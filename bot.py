@@ -711,6 +711,9 @@ _MEMBERSHIP_CACHE: Dict[int, Tuple[float, List[dict]]] = {}
 SHARED_REFERRAL_HOURS: Optional[float] = None
 _SHARED_DATA_READY = False
 _SHARED_SOURCE_URLS: Set[str] = set()
+# URLs deleted by an admin stay suppressed while a stale shared-config write
+# is retrying; otherwise the refresh loop can immediately re-add them.
+_DELETED_FIREBASE_URLS: Set[str] = set()
 _SHARED_DIRTY_USER_IDS: Set[str] = set()
 _SHARED_USER_SYNC_TASK = None
 _SHARED_CONFIG_SYNC_TASK = None
@@ -1061,7 +1064,8 @@ async def _refresh_shared_firebase_configs():
         url = urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
         while url.endswith(".json"):
             url = url[:-5].rstrip("/")
-        if not ("firebaseio.com" in url or "firebasedatabase.app" in url) or url in remote_urls:
+        if (not ("firebaseio.com" in url or "firebasedatabase.app" in url)
+                or url in remote_urls or url in _DELETED_FIREBASE_URLS):
             continue
         if len(remote) >= MAX_FIREBASES:
             break
@@ -4291,6 +4295,7 @@ async def admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await session.close()
 
             tag = f"FB{len(global_fb_list) + 1}"
+            _DELETED_FIREBASE_URLS.discard(url)
             global_fb_list.append((url, tag))
             existing_urls.add(url)
             added.append((url, tag, len(clients)))
@@ -4365,6 +4370,7 @@ async def admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=admin_back_kb())
             return
         new_tag = f"FB{len(global_fb_list) + 1}"
+        _DELETED_FIREBASE_URLS.discard(url)
         global_fb_list.append((url, new_tag))
         if not _save_global_firebases():
             global_fb_list.pop()
@@ -4439,10 +4445,19 @@ async def admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("payment_admin_action") or context.user_data.get("admin_action"):
+    """Route admin text through the same per-user lock as button callbacks.
+
+    Add-Firebase URLs and payment settings update context.user_data; without
+    this lock a fast button tap could race that state and make the input look
+    randomly ignored.
+    """
+    if not (context.user_data.get("payment_admin_action")
+            or context.user_data.get("admin_action")):
+        return
+    user_id = update.effective_user.id
+    lock = _BUTTON_LOCKS.setdefault(user_id, asyncio.Lock())
+    async with lock:
         await admin_text_input(update, context)
-    else:
-        pass
 
 
 async def payment_screenshot_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5463,9 +5478,11 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
                 await _answer_callback_once(q, "❌ Firebase nahi mila — shayad pehle se delete ho gaya!", show_alert=True)
                 await _admin_show_firebases(q)
                 return
+            global _DELETED_FIREBASE_URLS, _SHARED_CONFIG_SYNC_TASK
             old_tags_by_url = {url: tag for url, tag in global_fb_list}
             removed = global_fb_list.pop(idx)
             removed_url, removed_tag = removed
+            _DELETED_FIREBASE_URLS.add(removed_url)
             global_fb_keys.pop(removed_url, None)
             global_fb_labels.pop(removed_url, None)
             _SHARED_SOURCE_URLS.discard(removed_url)
@@ -5507,7 +5524,8 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
                     max(0, len(session_state["fb_list"]) - 1))
             # Avoid scheduling a second shared PATCH here; the awaited write
             # immediately below must be the only delete synchronization.
-            _save_global_firebases(schedule_shared=False)
+            if not _save_global_firebases(schedule_shared=False):
+                logger.error("Firebase delete local save failed: %s", removed_url)
             _save_global_device_cache(global_device_cache)
             stale_sync = _SHARED_CONFIG_SYNC_TASK
             if stale_sync is not None and not stale_sync.done():
@@ -5515,6 +5533,8 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
                 await asyncio.gather(stale_sync, return_exceptions=True)
             _SHARED_CONFIG_SYNC_TASK = None
             sync_result = await _persist_shared_firebase_configs() if _SHARED_DATA_READY else None
+            if _SHARED_DATA_READY and sync_result is not True:
+                logger.warning("Firebase delete shared sync did not confirm: %s", removed_url)
             # Keep the admin view focused on the live Firebase counts.  Do not
             # replace it with a separate deletion-status message; the admin is
             # already choosing Firebase sources from this panel intentionally.

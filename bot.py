@@ -3883,13 +3883,26 @@ _START_DEBOUNCE_SECONDS = 3.0
 
 
 async def _answer_callback_once(query, *args, **kwargs):
-    """Acknowledge a callback at most once, including handler-level alerts."""
+    """Acknowledge a callback at most once, including handler-level alerts.
+
+    Telegram expires callback queries after ~30 seconds.  When the bot is busy
+    the update may arrive after that window; answering then raises BadRequest.
+    Treat that as a normal timeout instead of an error so the logs stay clean
+    and the rest of the handler can still run.
+    """
     query_id = query.id
     if query_id in _ANSWERED_CALLBACK_IDS:
         return None
     _ANSWERED_CALLBACK_IDS.add(query_id)
     try:
         return await query.answer(*args, **kwargs)
+    except BadRequest as exc:
+        msg = str(exc).lower()
+        if "query is too old" in msg or "query id is invalid" in msg:
+            logger.debug("ignored expired callback query id=%s", query_id)
+            return None
+        _ANSWERED_CALLBACK_IDS.discard(query_id)
+        raise
     except Exception:
         _ANSWERED_CALLBACK_IDS.discard(query_id)
         raise
@@ -6388,11 +6401,18 @@ async def _channel_member_update(update: Update, context: ContextTypes.DEFAULT_T
 
 async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
-    if isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
-        # Telegram reports a normal no-op when a button re-renders identical
-        # content. Avoid traceback/log storms from repeated taps.
-        logger.debug("ignored no-op Telegram message edit")
-        return
+    if isinstance(error, BadRequest):
+        msg = str(error).lower()
+        if "message is not modified" in msg:
+            # Telegram reports a normal no-op when a button re-renders identical
+            # content. Avoid traceback/log storms from repeated taps.
+            logger.debug("ignored no-op Telegram message edit")
+            return
+        if "query is too old" in msg or "query id is invalid" in msg:
+            # Callback answered after Telegram's ~30 s window.  Common under load;
+            # already handled in _answer_callback_once, but catch any remaining cases.
+            logger.debug("ignored expired callback query")
+            return
     logger.error(
         "telegram handler error update=%s: %s",
         type(update).__name__, error,

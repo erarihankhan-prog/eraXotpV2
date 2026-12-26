@@ -4933,6 +4933,12 @@ def start_sms_monitor(bot, uid: int, chat_id: int, device_id: str,
                        unlimited: bool = False, baseline_fingerprints=None,
                        fb_url: str = "", view_message_id: int = None,
                        phone: str = "", initial_online: bool = True):
+    # Skip restart if already monitoring the exact same device for this user.
+    # Repeated restarts were creating load and log spam.
+    existing = sms_monitor_state.get(uid)
+    if existing and existing.get("device_id") == device_id and existing.get("fb_url") == fb_url:
+        logger.debug("sms monitor already running uid=%s device=%s — skip restart", uid, device_id)
+        return
     stop_sms_monitor(uid)
     task_token = object()
     now = time.monotonic()

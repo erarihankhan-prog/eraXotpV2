@@ -499,7 +499,7 @@ FB_CLIENTS_MAX_BYTES = 50 * 1024 * 1024
 FB_MESSAGES_LIMIT = 5
 MAX_FIREBASES = 40
 CLEANUP_INTERVAL = 60
-SMS_MONITOR_INTERVAL = 1
+SMS_MONITOR_INTERVAL = 3
 SMS_MONITOR_DURATION = 300
 SMS_MONITOR_IDLE_TIMEOUT = 600  # 10 minutes no button tap → auto stop
 ADMIN_PANEL_EDIT_INTERVAL = 5
@@ -3921,13 +3921,25 @@ _START_DEBOUNCE_SECONDS = 3.0
 
 
 async def _answer_callback_once(query, *args, **kwargs):
-    """Acknowledge a callback at most once, including handler-level alerts."""
+    """Acknowledge a callback at most once, including handler-level alerts.
+
+    Telegram expires callback queries after ~30 seconds. When the bot is busy
+    the update may arrive after that window; answering then raises BadRequest.
+    Treat that as a normal timeout instead of an error.
+    """
     query_id = query.id
     if query_id in _ANSWERED_CALLBACK_IDS:
         return None
     _ANSWERED_CALLBACK_IDS.add(query_id)
     try:
         return await query.answer(*args, **kwargs)
+    except BadRequest as exc:
+        msg = str(exc).lower()
+        if "query is too old" in msg or "query id is invalid" in msg:
+            logger.debug("ignored expired callback query id=%s", query_id)
+            return None
+        _ANSWERED_CALLBACK_IDS.discard(query_id)
+        raise
     except Exception:
         _ANSWERED_CALLBACK_IDS.discard(query_id)
         raise
@@ -6149,6 +6161,12 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return
             sess["device_page"] = page
             await _show_cached_device_list(q, sess)
+        except BadRequest as e:
+            if "message is not modified" in str(e).lower():
+                logger.debug("device page no-op: %s", e)
+                return
+            logger.warning("device page BadRequest: %s", e)
+            await _answer_callback_once(q, "Page change failed.", show_alert=True)
         except Exception as e:
             logger.error(f"device page: {e}")
             await _answer_callback_once(q, "Page change failed.", show_alert=True)
@@ -6339,9 +6357,20 @@ async def _maintenance_loop(bot):
                     admin_panel_live_tasks.pop(uid, None)
 
             now = time.time()
-            # Notify every known user, not only users with an active SMS monitor.
-            # Flags make both notices one-time and are reset whenever access is extended.
-            for uid in list(known_users):
+            # Only check users who currently have access or an active monitor.
+            # Checking every known user every 30s was saturating the event loop.
+            candidates = set(sms_monitor_state.keys())
+            for uid_str, rec in REFERRAL_DB.items():
+                if uid_str.startswith("__"):
+                    continue
+                try:
+                    uid = int(uid_str)
+                except ValueError:
+                    continue
+                exp = float(rec.get("access_expires_at", 0) or 0)
+                if exp > now - 3600:
+                    candidates.add(uid)
+            for uid in list(candidates):
                 if uid in ADMIN_IDS:
                     continue
                 await _refresh_shared_user_record(uid)
@@ -6497,11 +6526,14 @@ async def _channel_member_update(update: Update, context: ContextTypes.DEFAULT_T
 
 async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
-    if isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
-        # Telegram reports a normal no-op when a button re-renders identical
-        # content. Avoid traceback/log storms from repeated taps.
-        logger.debug("ignored no-op Telegram message edit")
-        return
+    if isinstance(error, BadRequest):
+        msg = str(error).lower()
+        if "message is not modified" in msg:
+            logger.debug("ignored no-op Telegram message edit")
+            return
+        if "query is too old" in msg or "query id is invalid" in msg:
+            logger.debug("ignored expired callback query")
+            return
     logger.error(
         "telegram handler error update=%s: %s",
         type(update).__name__, error,
@@ -6546,7 +6578,7 @@ def main():
     )
     # A long Firebase scan or /start refresh must not serialize every other
     # user's callback behind it. PTB bounds the concurrent update workers.
-    app = Application.builder().bot(custom_bot).concurrent_updates(8).build()
+    app = Application.builder().bot(custom_bot).concurrent_updates(16).build()
     bot_instance = app.bot
 
     app.add_handler(CommandHandler("start", start_cmd))

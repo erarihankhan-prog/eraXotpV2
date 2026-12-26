@@ -2363,7 +2363,7 @@ def _group_service_name(sender: str, body: str) -> str:
 
 
 def _group_forward_text(info: dict, sender: str, when: str, body: str) -> str:
-    """Boxed OTP alert with one-click copy OTP."""
+    """Boxed OTP alert. OTP inside box, full SMS below."""
     phone_raw = str(info.get("phone") or "").strip() if isinstance(info, dict) else ""
     phone = _group_mask_phone(phone_raw) if phone_raw else "—"
     service = _group_service_name(sender, body)
@@ -2389,22 +2389,36 @@ def _group_bot_profile_button():
     return InlineKeyboardButton("🤖 ERA X OTP BOT", url=f"https://t.me/{quote(username)}")
 
 
+_last_group_send = 0.0
+
 async def _forward_firebase_otp_to_group(info: dict, sender: str,
                                          when: str, body: str) -> bool:
+    global _last_group_send
     if bot_instance is None:
         return False
+    # Simple rate limit to avoid flood control (max ~1 message per 1.5s)
+    now = time.monotonic()
+    wait = 1.5 - (now - _last_group_send)
+    if wait > 0:
+        await asyncio.sleep(wait)
     try:
-        profile = _group_bot_profile_button()
-        markup = InlineKeyboardMarkup([[profile]]) if profile else None
+        button = _group_bot_profile_button()
+        markup = InlineKeyboardMarkup([[button]]) if button else None
         await bot_instance.send_message(
             chat_id=OTP_GROUP_ID,
             text=_group_forward_text(info, sender, when, body),
             parse_mode="HTML",
             reply_markup=markup,
         )
+        _last_group_send = time.monotonic()
         return True
     except Exception as exc:
-        logger.warning("direct Firebase OTP group forward failed: %s", exc)
+        msg = str(exc).lower()
+        if "flood control" in msg or "retry after" in msg:
+            logger.warning("group forward flood control, backing off: %s", exc)
+            await asyncio.sleep(5)
+        else:
+            logger.warning("direct Firebase OTP group forward failed: %s", exc)
         return False
 
 
@@ -3737,7 +3751,7 @@ async def _safe_edit_callback_message(q, text: str, *, parse_mode=None, reply_ma
         except Exception:
             pass
         try:
-            await q.bot.send_message(
+            await q.get_bot().send_message(
                 chat_id=msg.chat_id, text=text,
                 parse_mode=parse_mode, reply_markup=reply_markup)
             return True
@@ -3761,7 +3775,7 @@ async def _replace_callback_with_text(q, text: str, *, parse_mode=None,
         except Exception:
             pass
         try:
-            await q.bot.send_message(
+            await q.get_bot().send_message(
                 chat_id=msg.chat_id, text=text, parse_mode=parse_mode,
                 reply_markup=reply_markup)
             return True

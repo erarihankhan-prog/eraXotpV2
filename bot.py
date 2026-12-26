@@ -3313,19 +3313,35 @@ def admin_gift_kb():
     ])
 
 
-def admin_firebases_kb():
+FB_PER_PAGE = 10
+
+def admin_firebases_kb(page: int = 0):
     rows = []
+    total = len(global_fb_list)
+    total_pages = max(1, (total + FB_PER_PAGE - 1) // FB_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * FB_PER_PAGE
+    end = min(start + FB_PER_PAGE, total)
     if not global_fb_list:
         rows.append([styled_button("➕ ADD FIREBASE", "admin_add_firebase", "success")])
     else:
-        for i, (url, tag) in enumerate(global_fb_list):
+        for i in range(start, end):
+            url, tag = global_fb_list[i]
             rows.append([styled_button(f"🔥 {tag}", f"admin_fb_info:{i}", "primary")])
             rows.append([
-                styled_button("🔄 REFRESH", f"admin_fb_refresh:{i}", "success"),
-                styled_button("🗑 DELETE", f"admin_fb_delete:{i}", "danger"),
+                styled_button("🔄 REFRESH", f"admin_fb_refresh:{i}:{page}", "success"),
+                styled_button("🗑 DELETE", f"admin_fb_delete:{i}:{page}", "danger"),
             ])
         if len(global_fb_list) < MAX_FIREBASES:
             rows.append([styled_button("➕ ADD FIREBASE", "admin_add_firebase", "success")])
+    nav = []
+    if page > 0:
+        nav.append(styled_button("◀️ PREV", f"admin_fb_page:{page-1}", "primary"))
+    nav.append(styled_button(f"{page+1}/{total_pages}", "admin_fb_page_info", "primary"))
+    if page < total_pages - 1:
+        nav.append(styled_button("NEXT ▶️", f"admin_fb_page:{page+1}", "primary"))
+    if nav:
+        rows.append(nav)
     rows.append([styled_button("🔙 ADMIN PANEL", "admin_back", "danger")])
     return InlineKeyboardMarkup(rows)
 
@@ -3463,27 +3479,34 @@ def _admin_recent_otp_numbers(tag: str) -> List[str]:
     })
 
 
-def _build_admin_fb_text() -> str:
+def _build_admin_fb_text(page: int = 0) -> str:
     if not global_fb_list:
         return ("📋 *Manage Firebases*\n\n"
                 "Abhi koi Firebase add nahi hai.\n"
                 "➕ ADD FIREBASE se URL add karo.")
-    lines = ["📋 *Manage Firebases*\n"]
+    total = len(global_fb_list)
+    total_pages = max(1, (total + FB_PER_PAGE - 1) // FB_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * FB_PER_PAGE
+    end = min(start + FB_PER_PAGE, total)
+    lines = [f"📋 *Manage Firebases* (Page {page+1}/{total_pages})\n"]
     per_fb = global_device_cache.get("per_fb", {}) or {}
-    for url, tag in global_fb_list:
+    for i in range(start, end):
+        url, tag = global_fb_list[i]
         counts = per_fb.get(tag) or {}
         offline = int(counts.get("offline", 0))
         active_numbers = _admin_recent_otp_numbers(tag)
-        number_line = ", ".join(active_numbers) if active_numbers else "None"
+        number_line = ", ".join(active_numbers[:5]) if active_numbers else "None"
+        if len(active_numbers) > 5:
+            number_line += f" +{len(active_numbers)-5}"
         lines.append(
             f"*{tag}*\n   🟢 {len(active_numbers)}  |  🔴 {offline}  |  📊 {len(active_numbers) + offline}\n"
-            f"   📱 Active Numbers (OTP ≤{RECENT_OTP_HOURS}h): `{number_line}`")
-    lines.append(f"\nTotal panels: {len(global_fb_list)}/{MAX_FIREBASES}")
+            f"   📱 Active (≤{RECENT_OTP_HOURS}h): `{number_line}`")
+    lines.append(f"\nTotal panels: {total}/{MAX_FIREBASES}")
     lines.append(f"Cache: `{global_device_cache.get('updated_at') or 'not loaded'}`")
     remaining = _seconds_until_next_refresh()
     mins, secs = divmod(remaining, 60)
     lines.append(f"\n⏳ Next auto-refresh in: *{mins}:{secs:02d}*")
-    lines.append("🔄 REFRESH se abhi update karo.")
     return "\n".join(lines)
 
 
@@ -4969,10 +4992,10 @@ def _admin_only(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 
-async def _admin_show_firebases(q):
-    text = _build_admin_fb_text()
+async def _admin_show_firebases(q, page: int = 0):
+    text = _build_admin_fb_text(page)
     await q.edit_message_text(text, parse_mode="Markdown",
-                              reply_markup=admin_firebases_kb())
+                              reply_markup=admin_firebases_kb(page))
     await _start_admin_panel_live_task(
         q.get_bot(), q.from_user.id, q.message.chat_id, q.message.message_id)
 
@@ -5469,7 +5492,19 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if data == "admin_manage_fb":
-        await _admin_show_firebases(q)
+        await _admin_show_firebases(q, page=0)
+        return
+
+    if data.startswith("admin_fb_page:"):
+        try:
+            page = int(data.split(":", 1)[1])
+            await _admin_show_firebases(q, page=page)
+        except Exception:
+            await _answer_callback_once(q, "Invalid page.", show_alert=True)
+        return
+
+    if data == "admin_fb_page_info":
+        await _answer_callback_once(q, "Firebase page")
         return
 
     if data.startswith("admin_fb_refresh:"):
@@ -5496,7 +5531,9 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
     # Firebase: delete requires an explicit confirmation, matching main.py.
     if data.startswith("admin_fb_delete:"):
         try:
-            idx = int(data.split(":", 1)[1])
+            parts = data.split(":")
+            idx = int(parts[1])
+            page = int(parts[2]) if len(parts) > 2 else 0
         except (IndexError, ValueError):
             await _answer_callback_once(q, "Invalid Firebase.", show_alert=True)
             return
@@ -5526,15 +5563,17 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
             "क्या आप sure हैं?",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
-                [styled_button("✅ YES, DELETE", f"admin_fb_delete_ok:{idx}", "danger")],
-                [styled_button("❌ CANCEL", "admin_fb_delete_cancel", "primary")],
+                [styled_button("✅ YES, DELETE", f"admin_fb_delete_ok:{idx}:{page}", "danger")],
+                [styled_button("❌ CANCEL", f"admin_fb_delete_cancel:{page}", "primary")],
             ]))
         return
 
     # Firebase: delete confirmed.
     if data.startswith("admin_fb_delete_ok:"):
         try:
-            idx = int(data.split(":", 1)[1])
+            parts = data.split(":")
+            idx = int(parts[1])
+            page = int(parts[2]) if len(parts) > 2 else 0
             if idx < 0 or idx >= len(global_fb_list):
                 await _answer_callback_once(q, "❌ Firebase nahi mila — shayad pehle se delete ho gaya!", show_alert=True)
                 await _admin_show_firebases(q)
@@ -5599,14 +5638,23 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
             # Keep the admin view focused on the live Firebase counts.  Do not
             # replace it with a separate deletion-status message; the admin is
             # already choosing Firebase sources from this panel intentionally.
-            await _admin_show_firebases(q)
+            total = len(global_fb_list)
+            total_pages = max(1, (total + FB_PER_PAGE - 1) // FB_PER_PAGE)
+            page = max(0, min(page, total_pages - 1))
+            await _admin_show_firebases(q, page=page)
         except Exception as e:
             logger.error("admin_fb_delete: %s", e)
             await _answer_callback_once(q, "Delete failed.", show_alert=True)
         return
 
-    if data == "admin_fb_delete_cancel":
-        await _admin_show_firebases(q)
+    if data.startswith("admin_fb_delete_cancel"):
+        page = 0
+        if ":" in data:
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                page = 0
+        await _admin_show_firebases(q, page=page)
         return
 
     if data.startswith("admin_fb_info:"):
@@ -6507,7 +6555,7 @@ def main():
         _channel_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(
         admin_callback,
-        pattern=r"^admin_(back|stats|channels|add_channel|add_firebase|bulk_add_firebase|manage_fb|broadcast|toggle_maintenance|toggle_usdt|toggle_upi|usd_toggle_network:.+|payment_edit_plan:.+|remove_channel:\d+|fb_refresh:\d+|fb_delete:\d+|fb_delete_ok:\d+|fb_delete_cancel|fb_info:\d+|gift_access|gift_single|gift_all|referral_reward|adjust_time|ban_user|user_detail|apply_ban:\d+:(?:ban|unban)|payment_settings|inr_pricing|usd_pricing|usd_network:.+|usd_settings:.+|usd_wallet:.+|usd_qr:.+|payment_add_plan:.+|payment_delete_plan:.+|payment_set_upi|payment_set_upi_qr|payment_set_usdt|payment_set_usdt_qr|upi_manager|upi_add|upi_noop:.+|upi_default:.+|upi_delete:.+|pending_payments|payment_view:.+|payment_approve:.+|payment_reject:.+)$"))
+        pattern=r"^admin_(back|stats|channels|add_channel|add_firebase|bulk_add_firebase|manage_fb|broadcast|toggle_maintenance|toggle_usdt|toggle_upi|usd_toggle_network:.+|payment_edit_plan:.+|remove_channel:\d+|fb_refresh:\d+(:\d+)?|fb_delete:\d+(:\d+)?|fb_delete_ok:\d+(:\d+)?|fb_delete_cancel(:\d+)?|fb_info:\d+|fb_page:\d+|fb_page_info|gift_access|gift_single|gift_all|referral_reward|adjust_time|ban_user|user_detail|apply_ban:\d+:(?:ban|unban)|payment_settings|inr_pricing|usd_pricing|usd_network:.+|usd_settings:.+|usd_wallet:.+|usd_qr:.+|payment_add_plan:.+|payment_delete_plan:.+|payment_set_upi|payment_set_upi_qr|payment_set_usdt|payment_set_usdt_qr|upi_manager|upi_add|upi_noop:.+|upi_default:.+|upi_delete:.+|pending_payments|payment_view:.+|payment_approve:.+|payment_reject:.+)$"))
     app.add_handler(CallbackQueryHandler(generate_number_callback,
                                           pattern=r"^(generate_number|change_number)$"))
     app.add_handler(CallbackQueryHandler(

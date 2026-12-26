@@ -499,7 +499,7 @@ FB_CLIENTS_MAX_BYTES = 50 * 1024 * 1024
 FB_MESSAGES_LIMIT = 5
 MAX_FIREBASES = 40
 CLEANUP_INTERVAL = 60
-SMS_MONITOR_INTERVAL = 3
+SMS_MONITOR_INTERVAL = 5
 SMS_MONITOR_DURATION = 300
 SMS_MONITOR_IDLE_TIMEOUT = 600  # 10 minutes no button tap → auto stop
 ADMIN_PANEL_EDIT_INTERVAL = 5
@@ -6584,7 +6584,7 @@ def main():
     )
     # A long Firebase scan or /start refresh must not serialize every other
     # user's callback behind it. PTB bounds the concurrent update workers.
-    app = Application.builder().bot(custom_bot).concurrent_updates(16).build()
+    app = Application.builder().bot(custom_bot).concurrent_updates(12).build()
     bot_instance = app.bot
 
     app.add_handler(CommandHandler("start", start_cmd))

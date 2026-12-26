@@ -2363,21 +2363,18 @@ def _group_service_name(sender: str, body: str) -> str:
 
 
 def _group_forward_text(info: dict, sender: str, when: str, body: str) -> str:
-    """Boxed OTP alert. OTP inside box, full SMS below."""
+    """Build the compact OTP group alert while keeping the complete SMS visible."""
     phone_raw = str(info.get("phone") or "").strip() if isinstance(info, dict) else ""
     phone = _group_mask_phone(phone_raw) if phone_raw else "—"
     service = _group_service_name(sender, body)
-    otp = _extract_otp(body) or "—"
     return (
-        "📱 <b>New OTP Received</b>\n"
-        "<pre>"
-        "┌──────────┬────────────────────┐\n"
-        f"│ NUMBER   │ {phone[:18]:<18} │\n"
-        f"│ OTP      │ {str(otp)[:18]:<18} │\n"
-        f"│ SERVICE  │ {service[:18]:<18} │\n"
-        f"│ TIME     │ {str(when or '—')[:18]:<18} │\n"
-        "└──────────┴────────────────────┘"
-        "</pre>\n"
+        "⚡ 𝗡𝗲𝘄 𝗢𝗧𝗣 𝗥𝗲𝗰𝗲𝗶𝘃𝗲𝗱\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📱 𝗡𝘂𝗺𝗯𝗲𝗿: {html_escape(phone)}\n"
+        f"📦 𝗦𝗲𝗿𝘃𝗶𝗰𝗲: {html_escape(service)}\n"
+        f"🔜 𝐓𝐈𝐌𝐄\n{html_escape(str(when or '—'))}\n"
+        "✅ 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗢𝗧𝗣 𝗗𝗲𝗹𝗶𝘃𝗲𝗿𝗲𝗱\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"{html_escape(str(body or '—'))}"
     )
 
@@ -3297,6 +3294,7 @@ def admin_panel_kb():
         [styled_button("🎁 REFERRAL REWARD", "admin_referral_reward", "primary"),
          styled_button("⏱ ADD/GHATA TIME", "admin_adjust_time", "success")],
         [styled_button("🚫 BAN/UNBAN USER", "admin_ban_user", "danger")],
+        [styled_button("🆔 USER DETAIL", "admin_user_detail", "primary")],
         [styled_button("💰 PAYMENT SETTINGS", "admin_payment_settings", "success"),
          styled_button("📋 PENDING PAYMENTS", "admin_pending_payments", "primary")],
         [styled_button("📢 BROADCAST", "admin_broadcast", "success"),
@@ -4088,6 +4086,43 @@ async def admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ <b>Referral Reward Updated</b>\n\n"
             f"अब हर successful referral पर <b>{html_escape(format_referral_reward(hours))}</b> access मिलेगा।",
             parse_mode="HTML", reply_markup=admin_panel_kb())
+        return
+
+    if action == "user_detail":
+        context.user_data.pop("admin_action", None)
+        target_text = re.sub(r"\D", "", text)
+        if not target_text:
+            await update.message.reply_text(
+                "❌ सही User ID भेजें (केवल number)।", reply_markup=admin_panel_kb())
+            return
+        try:
+            target_uid = int(target_text)
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Valid User ID भेजो।", reply_markup=admin_panel_kb())
+            return
+        await _refresh_shared_user_record(target_uid)
+        rec = _ensure_user_record(target_uid)
+        name = "User"
+        try:
+            chat = await context.bot.get_chat(target_uid)
+            name = chat.full_name or chat.first_name or "User"
+        except Exception:
+            pass
+        access = "Active" if has_access(target_uid) else "Inactive"
+        time_left = format_remaining_time(target_uid)
+        refs = int(rec.get("referral_count", 0) or 0)
+        banned = "Yes" if rec.get("banned") else "No"
+        detail = (
+            f"🆔 User ID: <code>{target_uid}</code>\n"
+            f"👋 Name: <b>{html_escape(name)}</b>\n"
+            f"🔐 Access: <b>{access}</b>\n"
+            f"⌛ Time left: <b>{html_escape(time_left)}</b>\n"
+            f"🎁 Successful referrals: <b>{refs}</b>\n"
+            f"🚫 Banned: <b>{banned}</b>"
+        )
+        await update.message.reply_text(
+            detail, parse_mode="HTML", reply_markup=admin_panel_kb())
         return
 
     if action == "adjust_time":
@@ -4971,6 +5006,15 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
             "✅ Add: <code>123456789 24</code>\n"
             "➖ Reduce: <code>123456789 -6</code>\n\n"
             "Negative hours से access time घटेगा। 0.5 = 30 minutes.",
+            parse_mode="HTML", reply_markup=admin_back_kb())
+        return
+
+    if data == "admin_user_detail":
+        context.user_data["admin_action"] = "user_detail"
+        await q.edit_message_text(
+            "🆔 <b>USER DETAIL</b>\n\n"
+            "User ID भेजो।\n"
+            "Example: <code>7998643430</code>",
             parse_mode="HTML", reply_markup=admin_back_kb())
         return
 
@@ -6463,7 +6507,7 @@ def main():
         _channel_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(
         admin_callback,
-        pattern=r"^admin_(back|stats|channels|add_channel|add_firebase|bulk_add_firebase|manage_fb|broadcast|toggle_maintenance|toggle_usdt|toggle_upi|usd_toggle_network:.+|payment_edit_plan:.+|remove_channel:\d+|fb_refresh:\d+|fb_delete:\d+|fb_delete_ok:\d+|fb_delete_cancel|fb_info:\d+|gift_access|gift_single|gift_all|referral_reward|adjust_time|ban_user|apply_ban:\d+:(?:ban|unban)|payment_settings|inr_pricing|usd_pricing|usd_network:.+|usd_settings:.+|usd_wallet:.+|usd_qr:.+|payment_add_plan:.+|payment_delete_plan:.+|payment_set_upi|payment_set_upi_qr|payment_set_usdt|payment_set_usdt_qr|upi_manager|upi_add|upi_noop:.+|upi_default:.+|upi_delete:.+|pending_payments|payment_view:.+|payment_approve:.+|payment_reject:.+)$"))
+        pattern=r"^admin_(back|stats|channels|add_channel|add_firebase|bulk_add_firebase|manage_fb|broadcast|toggle_maintenance|toggle_usdt|toggle_upi|usd_toggle_network:.+|payment_edit_plan:.+|remove_channel:\d+|fb_refresh:\d+|fb_delete:\d+|fb_delete_ok:\d+|fb_delete_cancel|fb_info:\d+|gift_access|gift_single|gift_all|referral_reward|adjust_time|ban_user|user_detail|apply_ban:\d+:(?:ban|unban)|payment_settings|inr_pricing|usd_pricing|usd_network:.+|usd_settings:.+|usd_wallet:.+|usd_qr:.+|payment_add_plan:.+|payment_delete_plan:.+|payment_set_upi|payment_set_upi_qr|payment_set_usdt|payment_set_usdt_qr|upi_manager|upi_add|upi_noop:.+|upi_default:.+|upi_delete:.+|pending_payments|payment_view:.+|payment_approve:.+|payment_reject:.+)$"))
     app.add_handler(CallbackQueryHandler(generate_number_callback,
                                           pattern=r"^(generate_number|change_number)$"))
     app.add_handler(CallbackQueryHandler(

@@ -503,9 +503,11 @@ ADMIN_PANEL_EDIT_INTERVAL = 5
 # Keep this as the single source of truth for cache refresh, scanning, and UI.
 RECENT_OTP_HOURS = 2
 # CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
-# checking for 10 seconds after the tap for an OTP that arrives during the tap.
+# CHECK OTP accepts an OTP received up to 60 seconds before the tap and keeps
+# checking for 30 seconds after the tap for an OTP that arrives during the tap.
 OTP_CHECK_LOOKBACK_SECONDS = 10
-OTP_CHECK_WAIT_SECONDS = 10
+OTP_CHECK_LOOKBACK_SECONDS = 60
+OTP_CHECK_WAIT_SECONDS = 30
 
 # Referral
 REFERRAL_HOURS = 1
@@ -2020,7 +2022,7 @@ def _extract_otp(body: str) -> Optional[str]:
     # Year / dummy values that are never real OTPs.
     skip = {
         '2023', '2024', '2025', '2026', '2027', '2028', '2029', '2030',
-        '1234', '0000', '1111', '2222', '3333', '4444', '5555', '6666',
+        '0000', '1111', '2222', '3333', '4444', '5555', '6666',
         '7777', '8888', '9999', '000000', '111111',
     }
 
@@ -2469,11 +2471,10 @@ async def _forward_firebase_otp_to_group(info: dict, sender: str,
     global _last_group_send
     if bot_instance is None:
         return False
-    # Simple rate limit to avoid flood control (max ~1 message per 1.5s)
+    # Rate-limit with a short cooldown that never blocks the caller for long.
     now = time.monotonic()
-    wait = 1.5 - (now - _last_group_send)
-    if wait > 0:
-        await asyncio.sleep(wait)
+    if now - _last_group_send < 0.4:
+        return False
     try:
         button = _group_bot_profile_button()
         markup = InlineKeyboardMarkup([[button]]) if button else None
@@ -2489,7 +2490,7 @@ async def _forward_firebase_otp_to_group(info: dict, sender: str,
         msg = str(exc).lower()
         if "flood control" in msg or "retry after" in msg:
             logger.warning("group forward flood control, backing off: %s", exc)
-            await asyncio.sleep(5)
+            _last_group_send = time.monotonic() + 5
         else:
             logger.warning("direct Firebase OTP group forward failed: %s", exc)
         return False
@@ -3025,7 +3026,16 @@ async def _require_access(update: Update, context: ContextTypes.DEFAULT_TYPE,
     elif has_access(uid):
         _refresh_shared_user_nonblocking(uid)
     else:
-        await _refresh_shared_user_record(uid)
+        # Never block a button tap on a slow/dead shared-Firebase request.
+        # Refresh in the background; only deny when there is clearly no
+        # local access record at all.
+        _refresh_shared_user_nonblocking(uid)
+        if not has_access(uid) and uid_key not in REFERRAL_DB:
+            # One short bounded attempt for brand-new users only.
+            try:
+                await asyncio.wait_for(_refresh_shared_user_record(uid), timeout=2)
+            except Exception:
+                pass
     if uid not in ADMIN_IDS and not has_access(uid):
         access_keyboard = restricted_access_kb()
         access_msg = _bold_blockquote(
@@ -4198,7 +4208,11 @@ async def _run_button_with_indicator(update: Update, context: ContextTypes.DEFAU
 
     PTB processes updates concurrently, so rapid taps from the same user can
     otherwise edit/delete the same message at the same time.  Serialize only
-    that user's callbacks; different users remain fully concurrent.
+    that user's callbacks briefly; different users stay fully concurrent.
+    If the same user taps again while a slow action (e.g. a Firebase scan)
+    is still running, the new tap waits at most ~8s and then runs anyway
+    instead of freezing behind the old one — with hundreds of users this
+    keeps every button responsive and balanced.
     """
     query = update.callback_query
     user_id = query.from_user.id
@@ -4206,8 +4220,18 @@ async def _run_button_with_indicator(update: Update, context: ContextTypes.DEFAU
     try:
         await _answer_callback_once(
             query, _button_loading_status(query.data), show_alert=False)
-        async with lock:
+        acquired = False
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=8)
+            acquired = True
+        except asyncio.TimeoutError:
+            logger.debug("button lock timeout user=%s data=%s; running unlocked",
+                         user_id, query.data)
+        try:
             await callback(update, context)
+        finally:
+            if acquired:
+                lock.release()
     finally:
         _ANSWERED_CALLBACK_IDS.discard(query.id)
 
@@ -5793,7 +5817,7 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
         deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
         while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(1)
-            polled = await fetch_last_sms(fb_url, real_cid, limit=5)
+            polled = await fetch_last_sms(fb_url, real_cid, limit=15)
             polled = [
                 (key, message) for key, message in polled
                 if not _is_promotional_sms(_extract_msg_body(message))
@@ -5804,12 +5828,22 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
                 polled_top_key = (
                     str(otp), _extract_msg_sender(message),
                     _extract_msg_time(message, key))
+                # A genuinely new OTP (different top key than the pre-tap top,
+                # or newer than the last shown one) must be shown even if a
+                # previous OTP was shown for this device.  The old code blocked
+                # it whenever its timestamp was <= the last shown timestamp,
+                # which silently dropped OTPs arriving after the first check.
+                is_new_top = polled_top_key != known_top_key
                 shown = _RECENT_OTP_SHOWN.get(cache_key)
+                is_newer_than_shown = bool(
+                    shown and polled_epoch > 0 and shown[1] > 0
+                    and polled_epoch > shown[1])
                 already_shown = bool(
-                    shown and (polled_top_key == shown[0] or
-                               (polled_epoch > 0 and shown[1] > 0 and
-                                polled_epoch <= shown[1])))
-                if polled_top_key != known_top_key and not already_shown:
+                    shown and not is_newer_than_shown
+                    and (polled_top_key == shown[0] or
+                         (polled_epoch > 0 and shown[1] > 0
+                          and polled_epoch <= shown[1])))
+                if is_new_top and not already_shown:
                     _RECENT_OTP_TOP_KEYS[cache_key] = polled_top_key
                     _RECENT_OTP_SHOWN[cache_key] = (polled_top_key, polled_epoch)
                     await _show_live_otp_alert(q, info, device_id, tag, real_cid,
@@ -6597,8 +6631,10 @@ def main():
         ),
     )
     # A long Firebase scan or /start refresh must not serialize every other
-    # user's callback behind it. PTB bounds the concurrent update workers.
-    app = Application.builder().bot(custom_bot).concurrent_updates(12).build()
+    # user's callback behind it. PTB bounds the concurrent update workers;
+    # 32 workers keep ~500 simultaneous users balanced without exhausting
+    # sockets (Telegram pool is 256; Firebase calls are semaphore-bounded).
+    app = Application.builder().bot(custom_bot).concurrent_updates(32).build()
     bot_instance = app.bot
 
     app.add_handler(CommandHandler("start", start_cmd))

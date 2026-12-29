@@ -6,8 +6,6 @@ Firebase SMS Dashboard Bot — FINAL
 - Referral System (1 refer = 3 hours)
 - Channel leave → referrer access revoke
 - Admin unlimited access
-- SMS monitor auto-stop on access revoke
-- SMS monitor idle timeout (10 min no button tap)
 - Admin Gift Access (single user / all users)
 """
 
@@ -53,6 +51,7 @@ CUSTOM_EMOJI_IDS = {
     '♾️': '6172458897362653921', '⚡️': '6053061091456457277',
     '👤': '5316887736823591263', '💬': '6052964261418769099',
     '📱': '5850292279503228917', '⌛': '6053323501073341449',
+    '🕐': '6242308461598610637',
     '📊': '6053234303192537471', '🔜': '6339037614800117523',
     '🤖': '6131812903126312195', '✅': '6267008582294705964',
     '🔗': '5206304887435986872', '👋': '6095851644468072524',
@@ -478,7 +477,7 @@ class CustomEmojiBot(Bot):
 # ============================================================
 # CONFIG
 # ============================================================
-BOT_TOKEN = '8929397197:AAF28Sff9Y9L1s-Iuv4xqLx2JkCENECouGI'
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8929397197:AAF28Sff9Y9L1s-Iuv4xqLx2JkCENECouGI").strip()
 ADMIN_IDS = [int(value) for value in os.getenv("ADMIN_IDS", "7998643430").split(",") if value.strip()]
 
 logging.basicConfig(
@@ -499,13 +498,14 @@ FB_CLIENTS_MAX_BYTES = 50 * 1024 * 1024
 FB_MESSAGES_LIMIT = 5
 MAX_FIREBASES = 40
 CLEANUP_INTERVAL = 60
-SMS_MONITOR_INTERVAL = 5
-SMS_MONITOR_DURATION = 300
-SMS_MONITOR_IDLE_TIMEOUT = 600  # 10 minutes no button tap → auto stop
 ADMIN_PANEL_EDIT_INTERVAL = 5
 # A number is considered active only when its newest valid OTP is this recent.
 # Keep this as the single source of truth for cache refresh, scanning, and UI.
-RECENT_OTP_HOURS = 6
+RECENT_OTP_HOURS = 2
+# CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
+# checking for 10 seconds after the tap for an OTP that arrives during the tap.
+OTP_CHECK_LOOKBACK_SECONDS = 10
+OTP_CHECK_WAIT_SECONDS = 10
 
 # Referral
 REFERRAL_HOURS = 1
@@ -545,7 +545,7 @@ ACCESS_EXPIRY_WARNING_SECONDS = 3 * 60
 DEVICE_STATUS_CHECK_INTERVAL = 5
 _GLOBAL_REFRESH_TASK = None
 # Short-lived caches reduce repeated external API calls while keeping access fresh.
-MEMBERSHIP_CACHE_TTL = 10.0
+MEMBERSHIP_CACHE_TTL = 300.0
 # Use stale-while-refresh behaviour for normal button clicks.  The shared
 # record is still refreshed regularly, but a slow Firebase request should not
 # block every Telegram callback.
@@ -1737,7 +1737,7 @@ def _load_global_device_cache():
         if "per_fb" not in saved:
             saved["per_fb"] = {}
         # Do not reuse IDs calculated with an older eligibility window.  The
-        # next refresh or number request will rebuild them using 6 hours.
+        # next refresh or number request will rebuild them using RECENT_OTP_HOURS.
         if saved.get("recent_otp_hours") != RECENT_OTP_HOURS:
             saved["recent_otp_hours"] = None
             saved["recent_otp_device_ids"] = None
@@ -1956,37 +1956,100 @@ def _extract_otp(body: str) -> Optional[str]:
         return None
     text = unicodedata.normalize("NFKC", str(body))
     text = text.replace("\u200b", " ").replace("\u00a0", " ")
-    
-    # Universal TEST code detection conditions
+
+    # OTP detection patterns (brand-independent: they match the *phrasing*
+    # used by banks, UPI apps, WhatsApp/Telegram/Instagram/Facebook/Google,
+    # Amazon/Flipkart, IRCTC, Aadhaar, crypto exchanges etc., so any
+    # service using those templates is covered).
+    # Order matters: explicit OTP-context patterns first (high confidence,
+    # so the right number wins when a message also contains amounts/dates),
+    # then wider phrasings, split/spaced codes, and finally standalone
+    # 8/6/5/4-digit fallbacks (longest first).
     patterns = [
-        r'\b(?:OTP|code|verification|verify|login|passcode)\D{0,20}(\d{4,8})\b',
-        r'\b(\d{4,8})\b(?:\D{0,20})(?:OTP|code|verification|verify|login)\b',
+        # --- explicit OTP/code context (original high-confidence set) ---
+        r'\b(\d{4,8})\b\s+is\s+(?:your\s+)?(?:one[- ]time\s+password|otp|verification\s+code|login\s+code|passcode)\b',
+        r'\b(?:one[- ]time\s+password|otp|verification\s+code|login\s+code|passcode)\b\s*(?:is|:)\s*(\d{4,8})\b',
+        r'\b(?:your|the)\s+(?:[A-Za-z]+\s+){0,4}(?:otp|verification\s+code|login\s+code|passcode)\s*(?:is|:)\s*(\d{4,8})\b',
+        r'(?<!\d)(\d{4,8})\s*is\b',
+        r'(?:OTP|One[\s\-]?Time[\s\-]?Password)\s*(?:is|:|\s)\s*(\d{4,8})',
+        r'(\d{4,8})\s+(?:is\s+)?(?:your|the)\s+(?:OTP|One[\s\-]?Time)',
+        r'(?:verification\s+code|verify\s+code|auth\s+code|login\s+code)\s*[:\-]?\s*(\d{4,8})',
+        r'(?:code|passcode|security\s+code|access\s+code)\s*[:\-]\s*(\d{4,8})',
+        r'(?:your|the)\s+(?:OTP|code|PIN|passcode)\s+(?:is\s+)?(\d{4,8})',
+        r'(?:PIN|pin)\s*[:\-]\s*(\d{4,8})',
+        r'\b(\d{6})\s+(?:is\s+)?(?:your|the|this)\b',
+        r'(?:is|:)\s+(\d{6})\b',
+        r'(?:is|:)\s+(\d{4})\b',
+        r'(?:is|:)\s+(\d{8})\b',
+        r'(?:is|:)\s+(\d{5})\b',
+        r'(?:use|enter|share)\s+(?:this\s+)?(?:OTP|code)\s*[:\-]?\s*(\d{4,8})',
+        r'(?:do not|dont|never)\s+share.*?(\d{6})',
+        r'(?:do not|dont|never)\s+share.*?(\d{4})',
+        r'(?:do not|dont|never)\s+share.*?(\d{8})',
+        r'valid\s+for.*?(\d{6})',
+        r'expires?\s+in.*?(\d{6})',
+        # --- wider phrasings (any website / app / bank / service) ---
+        r'\b(\d{4,8})\b\s+is\s+(?:the\s+)?(?:one[- ]time|otp|code|pin|passcode|password)\b',
+        r'(?:one[- ]time\s+)?(?:passcode|password|pin)\s*(?:is|:|-)?\s*(\d{4,8})\b',
+        r'(?:otp|code|pin|passcode)\s*[-:#]?\s*(\d{4,8})\b',
+        r'\b(\d{4,8})\b\s*(?:[-:#])?\s*(?:otp|code|pin|passcode)\b',
+        r'(?:otp|code|pin)\s+for\s+[^.]{0,40}?(?:is|:)\s*(\d{4,8})\b',
+        r'(?:verification|security|login|auth|access|confirmation)\s+(?:otp|code|pin|password)\s*(?:is|:|-)?\s*(\d{4,8})\b',
+        r'(?:login|sign[- ]?in)\s+(?:otp|code)\s*(?:is|:|-)?\s*(\d{4,8})\b',
+        r'(?:enter|type|input|submit|key in)\s+(?:the\s+)?(?:otp|code|pin|verification\s+code)?\s*[:\-]?\s*(\d{4,8})\b',
+        r'(?:use|using)\s+(\d{4,8})\s+(?:to|for)\s+(?:login|log in|verify|sign in|confirm|complete|authenticate)',
+        r'(\d{4,8})\s+(?:to|for)\s+(?:login|verify|confirm|complete|authenticate)\b',
+        r'(?:aapka|tumhara|aapke|tumhare)\s+(?:otp|code|pin)\s*[:\-]?\s*(\d{4,8})\b',
+        r'(\d{4,8})\s+(?:aapka|tumhara)\s+(?:otp|code|pin)\b',
+        r'(?:otp|code|pin)\s+(\d{4,8})\s+(?:hai|hoga|bheja)\b',
+        r"(?:do not|don't|never)\s+(?:share|disclose|reveal|tell).*?(\d{4,8})\b",
+        r'(?:^|\s)[A-Za-z]-(\d{4,8})\b',
+        r'(?:log in|login|sign in)\s+with\s+(?:this|the)?\s*(?:code|otp)\s*[:\-]?\s*(\d{4,8})\b',
+        r'(?:confirm|verify|validate)\s+(?:your\s+)?(?:identity|account|login|mobile|number)?\s*(?:with|using|by)?\s*(?:the\s+)?(?:code|otp)?\s*[:\-]?\s*(\d{4,8})\b',
+        # --- split / grouped / spaced codes ---
+        r'(?<!\d)(\d{3,4})\s*-\s*(\d{3,4})(?!\d)',
+        r'(?<!\d)(\d{2,4})-(\d{2,4})-(\d{2,4})(?!\d)',
+        r'(\d)\s+(\d)\s+(\d)\s+(\d)(?:\s+(\d))?(?:\s+(\d))?(?:\s+(\d))?(?:\s+(\d))?',
+        r'(?:valid|expires?|expiry|validity).*?(\d{4,8})\b',
+        # --- standalone fallbacks, longest first ---
+        r'\b(\d{8})\b',
+        r'\b(\d{6})\b',
+        r'\b(\d{5})\b',
+        r'\b(\d{4})\b',
     ]
-    
+    # Year / dummy values that are never real OTPs.
+    skip = {
+        '2023', '2024', '2025', '2026', '2027', '2028', '2029', '2030',
+        '1234', '0000', '1111', '2222', '3333', '4444', '5555', '6666',
+        '7777', '8888', '9999', '000000', '111111',
+    }
+
     for pattern in patterns:
         match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            try:
-                candidate = match.group(1)
-                if candidate and candidate.isdigit() and 4 <= len(candidate) <= 8:
-                    return candidate
-            except (AttributeError, IndexError):
-                pass
+        if not match:
+            continue
+        # Split/spaced-code patterns have several capture groups; join them.
+        try:
+            candidate = ''.join(g for g in match.groups() if g is not None)
+        except (AttributeError, IndexError):
+            continue
+        if (candidate and candidate.isdigit()
+                and 4 <= len(candidate) <= 8 and candidate not in skip):
+            return candidate
 
-    # Some SMS providers omit the literal OTP/code word. Accept a standalone
-    # 4-8 digit token, while avoiding phone-number and year-like values.
-    for match in re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", text):
+    # Alphanumeric codes (e.g. AB12CD) in an explicit OTP context only;
+    # the value must contain at least one digit and one letter.
+    match = re.search(
+        r'(?:otp|verification\s+code|login\s+code|passcode|security\s+code)\s*(?:is|:|-)\s*([A-Za-z0-9]{6,8})\b',
+        text, re.IGNORECASE)
+    if match:
         candidate = match.group(1)
-        if len(candidate) == 4 and candidate.startswith(("19", "20")):
-            continue
-        nearby = (text[max(0, match.start() - 18):match.start()] +
-                  text[match.end():match.end() + 18]).lower()
-        if any(token in nearby for token in ("phone", "mobile", "contact", "+91")):
-            continue
-        return candidate
+        if (any(ch.isdigit() for ch in candidate)
+                and any(ch.isalpha() for ch in candidate)
+                and candidate.upper() not in skip):
+            return candidate
 
     return None
-
 
 _PROMO_OFFER_PATTERNS = (
     re.compile(r"\b(?:best|top|premium)\s+(?:otp\s+)?panels?\b", re.I),
@@ -2266,10 +2329,12 @@ async def _refresh_global_device_cache_once():
         counts_task = fetch_counts_all_firebases(fb_snapshot, prefetched=prefetched)
         devices, (online_count, offline_count, per_fb) = await asyncio.gather(
             devices_task, counts_task)
-        # Keep the full online inventory for forwarding and other features,
-        # while recording the configured recent-OTP subset for admin displays.
-        recent_otp_devices = await _filter_devices_with_recent_otp(
-            dict(devices or {}), hours=RECENT_OTP_HOURS)
+        # Refresh the online device inventory here.  Like main.py, the
+        # background loop ALSO rebuilds recent-OTP eligibility right after
+        # the inventory snapshot, so the home screen count is always ready
+        # and /start never has to wait for it.  (Per-device results are
+        # cached for RECENT_OTP_CACHE_TTL, so repeat cycles stay cheap;
+        # GET NUMBER / CHECK OTP still fetch live on tap.)
         generated_online_per_fb = Counter(
             str(info.get("fb_tag")) for info in (devices or {}).values()
             if isinstance(info, dict) and info.get("fb_tag")
@@ -2278,7 +2343,7 @@ async def _refresh_global_device_cache_once():
             counts["online"] = int(generated_online_per_fb.get(str(tag), 0))
         global_device_cache = {
             "devices": devices or {},
-            "recent_otp_device_ids": sorted(recent_otp_devices),
+            "recent_otp_device_ids": None,
             "online_count": len(devices or {}),
             "raw_online_count": online_count,
             "offline_count": offline_count,
@@ -2286,6 +2351,17 @@ async def _refresh_global_device_cache_once():
             "recent_otp_hours": RECENT_OTP_HOURS,
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        # main.py style: rebuild the recent-OTP list in the same background
+        # pass so the home count is correct on the very next /start.
+        try:
+            eligible = await _filter_devices_with_recent_otp(
+                devices or {}, hours=RECENT_OTP_HOURS)
+            global_device_cache["recent_otp_device_ids"] = sorted(eligible)
+            global_device_cache["recent_otp_hours"] = RECENT_OTP_HOURS
+            global _RECENT_OTP_IDS_REFRESHED_AT
+            _RECENT_OTP_IDS_REFRESHED_AT = time.monotonic()
+        except Exception as exc:
+            logger.warning("background recent-OTP rebuild failed: %s", exc)
         _save_global_device_cache(global_device_cache)
         _last_refresh_time = time.monotonic()
     except Exception as exc:
@@ -2428,11 +2504,11 @@ async def _direct_firebase_group_forward_loop():
         while True:
             all_devices = global_device_cache.get("devices") or {}
             eligible_ids = set(global_device_cache.get("recent_otp_device_ids") or ())
-            # Group alerts are relevant to the same active-number set shown to
-            # users; avoid polling every cached client (often thousands) every
-            # few seconds when only a small subset has recent OTP activity.
+            # Direct group forwarding is explicitly enabled. When the on-demand
+            # recent-OTP cache is empty, use the current online inventory so a
+            # new SMS can be forwarded without waiting for a user tap.
             devices = {device_id: info for device_id, info in all_devices.items()
-                       if device_id in eligible_ids}
+                       if not eligible_ids or device_id in eligible_ids}
 
             async def _poll(device_item):
                 device_id, info = device_item
@@ -2462,7 +2538,7 @@ async def _direct_firebase_group_forward_loop():
                 target_key = (tag, str(info.get("real_cid", device_id)))
                 current = []
                 for ts_key, message in pairs:
-                    fingerprint = _msg_fingerprint(str(ts_key), message)
+                    fingerprint = _otp_message_fingerprint(str(ts_key), message)
                     current.append((fingerprint, str(ts_key), message))
 
                 baseline = _group_forward_baselines.setdefault(target_key, set())
@@ -2516,9 +2592,18 @@ async def fetch_last_sms(fb_url: str, device_id: str, limit: int = FB_MESSAGES_L
         url = build_fb_endpoint(fb_url, f"messages/{device_id}",
                                 query=f'orderBy="$key"&limitToLast={limit}')
         data, status, _ = await fb_get_json(session, url)
-        if status == "SUCCESS" and isinstance(data, (dict, list)):
+        if status == "SUCCESS" and isinstance(data, (dict, list)) and data:
             return _newest_with_keys(data, limit=limit)
         url = build_fb_endpoint(fb_url, f"messages/{device_id}")
+        data, status, _ = await fb_get_json(session, url)
+        if status == "SUCCESS" and isinstance(data, (dict, list)) and data:
+            return _newest_with_keys(data, limit=limit)
+        url = build_fb_endpoint(fb_url, f"clients/{device_id}/messages",
+                                query=f'orderBy="$key"&limitToLast={limit}')
+        data, status, _ = await fb_get_json(session, url)
+        if status == "SUCCESS" and isinstance(data, (dict, list)) and data:
+            return _newest_with_keys(data, limit=limit)
+        url = build_fb_endpoint(fb_url, f"clients/{device_id}/messages")
         data, status, _ = await fb_get_json(session, url)
         if status != "SUCCESS" or not isinstance(data, (dict, list)):
             return []
@@ -2529,7 +2614,6 @@ async def fetch_last_sms(fb_url: str, device_id: str, limit: int = FB_MESSAGES_L
                 await session.close()
             except Exception:
                 pass
-
 
 
 def _message_epoch(ts_key, message: dict) -> float:
@@ -2590,6 +2674,24 @@ def _message_epoch(ts_key, message: dict) -> float:
 
 
 _RECENT_OTP_CACHE: Dict[str, Tuple[float, float]] = {}
+_RECENT_OTP_TOP_KEYS: Dict[str, Tuple[str, str, str]] = {}
+_RECENT_OTP_SHOWN: Dict[str, Tuple[Tuple[str, str, str], float]] = {}
+
+
+def _latest_otp_record(pairs):
+    """Return the newest OTP record by message timestamp, not Firebase key order."""
+    candidates = []
+    for key, message in pairs:
+        body = _extract_msg_body(message)
+        if not body or _is_promotional_sms(body):
+            continue
+        otp = _extract_otp(body)
+        if otp:
+            candidates.append((key, message, otp, _message_epoch(key, message)))
+    if not candidates:
+        return None
+    dated = [item for item in candidates if item[3] > 0]
+    return max(dated, key=lambda item: item[3]) if dated else candidates[0]
 
 
 async def _filter_devices_with_recent_otp(devices: Dict[str, dict], hours: int = 6):
@@ -2625,12 +2727,25 @@ async def _filter_devices_with_recent_otp(devices: Dict[str, dict], hours: int =
                     info.get("fb_url", ""), info.get("real_cid", device_id),
                     limit=50, session=session)
             newest_otp_epoch = 0.0
+            newest_otp_key = None
             for ts_key, message in pairs:
                 body = _extract_msg_body(message)
                 if not body or _is_promotional_sms(body) or not _extract_otp(body):
                     continue
-                newest_otp_epoch = max(newest_otp_epoch, _message_epoch(ts_key, message))
+                otp = _extract_otp(body)
+                message_epoch = _message_epoch(ts_key, message)
+                if message_epoch > newest_otp_epoch:
+                    newest_otp_epoch = message_epoch
+                    newest_otp_key = (
+                        str(otp), _extract_msg_sender(message),
+                        _extract_msg_time(message, ts_key))
+                elif newest_otp_key is None:
+                    newest_otp_key = (
+                        str(otp), _extract_msg_sender(message),
+                        _extract_msg_time(message, ts_key))
             _RECENT_OTP_CACHE[cache_key] = (time.monotonic(), newest_otp_epoch)
+            if newest_otp_key is not None:
+                _RECENT_OTP_TOP_KEYS[cache_key] = newest_otp_key
             return item if newest_otp_epoch >= cutoff else None
         except Exception as exc:
             logger.warning("recent OTP filter failed for %s: %s", device_id, exc)
@@ -2651,12 +2766,17 @@ async def _filter_devices_with_recent_otp(devices: Dict[str, dict], hours: int =
 # SESSION STORE
 # ============================================================
 user_sessions: Dict[int, dict] = {}
-sms_monitor_tasks: Dict[int, asyncio.Task] = {}
-sms_monitor_state: Dict[int, dict] = {}
 admin_panel_live_tasks: Dict[int, asyncio.Task] = {}
+_OTP_CHECK_TASKS: Dict[int, asyncio.Task] = {}
 bot_instance: Optional[Bot] = None
 BOT_USERNAME: str = "Otp_random_bot"
 _INSTANCE_LOCK_HANDLE = None
+
+
+def _cancel_user_otp_check(user_id: int):
+    task = _OTP_CHECK_TASKS.pop(user_id, None)
+    if task and not task.done():
+        task.cancel()
 
 
 # ============================================================
@@ -2822,14 +2942,15 @@ async def send_welcome_photo(chat_id: int, first_name: str, *,
     """Send the welcome text without attaching any image."""
     try:
         if show_force_join:
-            caption = build_forcejoin_caption(first_name)
+            # Home/welcome screens are sent without the blockquote wrapper.
+            caption = _bold_text(build_forcejoin_caption(first_name))
         else:
-            caption = build_welcome_caption_joined(first_name, user_id)
+            caption = _bold_text(build_welcome_caption_joined(first_name, user_id))
         if bot is None:
             return
         await bot.send_message(
             chat_id=chat_id,
-            text=_bold_blockquote(caption),
+            text=caption,
             parse_mode="HTML",
             reply_markup=reply_markup,
         )
@@ -2879,7 +3000,7 @@ async def _require_access(update: Update, context: ContextTypes.DEFAULT_TYPE,
             if edit_target is not None and update.callback_query:
                 try:
                     await update.callback_query.edit_message_caption(
-                        caption=_bold_blockquote(caption),
+                        caption=_bold_text(caption),
                         parse_mode="HTML", reply_markup=kb)
                     return False
                 except Exception:
@@ -3188,10 +3309,15 @@ def _payment_plan_summary() -> str:
 
 
 async def _send_main_menu(context, chat_id: int, first_name: str, uid: int):
+    # Fast path: render instantly from the last saved count and refresh the
+    # recent-OTP list in the background (GET NUMBER still awaits it, so the
+    # number list itself is always exact).  Awaiting the filter here made
+    # every /start wait on hundreds of Firebase SMS fetches.
+    _trigger_recent_otp_refresh()
     kb = connect_inline_kb(uid)
     await context.bot.send_message(
         chat_id=chat_id,
-        text=_bold_blockquote(build_welcome_caption_joined(first_name, uid)),
+        text=_bold_text(build_welcome_caption_joined(first_name, uid)),
         parse_mode="HTML",
         reply_markup=kb,
     )
@@ -3244,6 +3370,44 @@ def _bold_blockquote(text: str) -> str:
         cursor = match.end()
     pieces.append(convert_plain(raw[cursor:]))
     return f"<blockquote>{''.join(pieces)}</blockquote>"
+
+
+def _bold_text(text: str) -> str:
+    """Bold-styled text without the <blockquote> wrapper (home screen)."""
+    if str(text).lstrip().startswith("<blockquote>"):
+        return re.sub(r"</?blockquote>", "", str(text), flags=re.IGNORECASE)
+    raw = str(text)
+
+    def convert_plain(value: str) -> str:
+        converted = []
+        for char in value.replace("*", ""):
+            code = ord(char)
+            if "A" <= char <= "Z":
+                converted.append(chr(0x1D5D4 + (code - ord("A"))))
+            elif "a" <= char <= "z":
+                converted.append(chr(0x1D5EE + (code - ord("a"))))
+            elif "0" <= char <= "9":
+                converted.append(chr(0x1D7EC + (code - ord("0"))))
+            else:
+                converted.append(char)
+        return html_escape("".join(converted), quote=False)
+
+    pieces = []
+    cursor = 0
+    pattern = re.compile(
+        r"(?P<html_code><code>(?P<html_inner>.*?)</code>)|(?P<bt>`(?P<bt_inner>[^`]+)`)",
+        re.DOTALL | re.IGNORECASE,
+    )
+    for match in pattern.finditer(raw):
+        pieces.append(convert_plain(raw[cursor:match.start()]))
+        if match.group("html_code"):
+            inner = match.group("html_inner")
+            pieces.append(f"<code>{html_escape(inner, quote=False)}</code>")
+        else:
+            pieces.append(f"<code>{html_escape(match.group('bt_inner'), quote=False)}</code>")
+        cursor = match.end()
+    pieces.append(convert_plain(raw[cursor:]))
+    return "".join(pieces)
 
 
 def styled_button(text: str, callback_data: str, style: str = None,
@@ -3386,7 +3550,7 @@ def device_list_kb(devices: Dict[str, dict], mode: str = "online", page: int = 0
     nav = []
     if page > 0:
         nav.append(styled_button("◀️ PREV", f"devpage:{page-1}", "primary"))
-    nav.append(styled_button(f"📄 {page+1}/{total_pages}", "device_page_info"))
+    nav.append(styled_button(f"📄 {page+1}/{total_pages}", f"devpage_sel:{page}"))
     if page < total_pages - 1:
         nav.append(styled_button("NEXT ▶️", f"devpage:{page+1}", "primary"))
     rows.append(nav)
@@ -3403,7 +3567,7 @@ def device_actions_kb(device_id: str, mode: str = "online", phone: str = ""):
         )])
     rows.extend([
         [
-            styled_button("📩 LAST 5 SMS", f"sms:{device_id}", "primary"),
+            styled_button("✅ CHECK OTP", f"sms:{device_id}", "primary"),
             styled_button("📱 CHANGE NUMBER", "change_number", "success"),
         ],
         [styled_button("🔙 BACK TO DEVICE LIST", "device_list", "danger")],
@@ -3413,16 +3577,9 @@ def device_actions_kb(device_id: str, mode: str = "online", phone: str = ""):
 
 def sms_view_kb(device_id: str, mode: str = "online"):
     return InlineKeyboardMarkup([
-        [styled_button("🔄 REFRESH", f"sms_refresh:{device_id}", "primary")],
+        [styled_button("✅ CHECK OTP AGAIN", f"sms_refresh:{device_id}", "primary")],
         [styled_button("📱 CHANGE NUMBER", "change_number", "success")],
         [styled_button("🔙 BACK TO DEVICE", f"dev:{device_id}", "danger")],
-    ])
-
-
-def sms_monitor_kb(device_id: str):
-    return InlineKeyboardMarkup([
-        [styled_button("⛔ STOP SMS MONITOR", f"smsmon_stop:{device_id}", "danger")],
-        [styled_button("🔙 BACK TO DEVICE", f"dev:{device_id}", "primary")],
     ])
 
 
@@ -3468,6 +3625,72 @@ def _cached_recent_otp_devices() -> Dict[str, dict]:
         and isinstance(info, dict)
         and _is_valid_phone(info.get("phone"))
     }
+
+
+_RECENT_OTP_IDS_REFRESHED_AT = 0.0
+_RECENT_OTP_IDS_TTL = 120.0
+
+
+async def _ensure_recent_otp_ids(force: bool = False):
+    """Refresh recent_otp_device_ids so the home screen count is correct on /start.
+
+    Root cause of the "home shows 0" bug: the background device refresh sets
+    recent_otp_device_ids to None (it only refreshes the online inventory),
+    and the list was only rebuilt when the user tapped GET NUMBER.  The home
+    caption counts _cached_recent_otp_devices(), which is empty until then.
+
+    This helper rebuilds the list on demand (using the 4-minute per-device
+    OTP cache, so repeat calls are cheap) and throttles rebuilds to once per
+    _RECENT_OTP_IDS_TTL seconds unless force=True.
+    """
+    global _RECENT_OTP_IDS_REFRESHED_AT
+    now_mono = time.monotonic()
+    eligible_ids = global_device_cache.get("recent_otp_device_ids")
+    fresh = (eligible_ids is not None
+             and global_device_cache.get("recent_otp_hours") == RECENT_OTP_HOURS
+             and now_mono - _RECENT_OTP_IDS_REFRESHED_AT < _RECENT_OTP_IDS_TTL)
+    if fresh and not force:
+        return
+    devices = dict(global_device_cache.get("devices") or {})
+    if not devices:
+        # No inventory snapshot yet; trigger one background-style refresh.
+        try:
+            await refresh_global_device_cache()
+        except Exception as exc:
+            logger.warning("home count: device refresh failed: %s", exc)
+        devices = dict(global_device_cache.get("devices") or {})
+        if not devices:
+            return
+    try:
+        eligible = await _filter_devices_with_recent_otp(
+            devices, hours=RECENT_OTP_HOURS)
+    except Exception as exc:
+        logger.warning("home count: recent-OTP filter failed: %s", exc)
+        return
+    global_device_cache["recent_otp_device_ids"] = sorted(eligible)
+    global_device_cache["recent_otp_hours"] = RECENT_OTP_HOURS
+    _RECENT_OTP_IDS_REFRESHED_AT = time.monotonic()
+    _save_global_device_cache(global_device_cache)
+
+
+_RECENT_OTP_IDS_TASK = None
+
+
+def _trigger_recent_otp_refresh():
+    """Kick off the home-count refresh in the background (never blocks /start).
+
+    The home caption renders instantly from the last saved list; the
+    background task rebuilds the list so the *next* /start (or menu_back)
+    shows the fresh count.  A single shared task prevents duplicate work.
+    """
+    global _RECENT_OTP_IDS_TASK
+    if _RECENT_OTP_IDS_TASK is not None and not _RECENT_OTP_IDS_TASK.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _RECENT_OTP_IDS_TASK = loop.create_task(_ensure_recent_otp_ids(force=True))
 
 
 def _admin_recent_otp_numbers(tag: str) -> List[str]:
@@ -3611,6 +3834,22 @@ def _build_device_view(device_id: str, info: dict):
     if isinstance(battery, (int, float)):
         battery = f"{int(battery)}%"
     status = "🟢 ONLINE" if online else "🔴 OFFLINE"
+    otp_cache_key = f"{info.get('fb_url', '')}|{real_cid}"
+    latest_otp = _RECENT_OTP_TOP_KEYS.get(otp_cache_key)
+    if latest_otp:
+        latest_otp_block = (
+            "╭━━━ 🔑 𝐋𝐀𝐓𝐄𝐒𝐓 𝐎𝐓𝐏 ━━━╮\n"
+            f"⚡ 𝐂𝐎𝐃𝐄   › {latest_otp[0]}\n"
+            f"📤 𝐒ᴇɴᴅᴇʀ › {latest_otp[1]}\n"
+            f"🕐 𝐓ɪᴍᴇ   › {latest_otp[2]}\n"
+            "╰━━━━━━━━━━━━━━━━━━━━━━╯"
+        )
+    else:
+        latest_otp_block = (
+            "╭━━━ 🔑 𝐋𝐀𝐓𝐄𝐒𝐓 𝐎𝐓𝐏 ━━━╮\n"
+            "⚡ 𝐂𝐎𝐃𝐄   › —\n"
+            "╰━━━━━━━━━━━━━━━━━━━━━━╯"
+        )
     text = (
         "╭━━━━━━━━━━━━━━━━━━━━━━╮\n"
         "🎲 𝐍𝐔𝐌𝐁𝐄𝐑 𝐆𝐄𝐍𝐄𝐑𝐀𝐓𝐄𝐃\n"
@@ -3622,10 +3861,7 @@ def _build_device_view(device_id: str, info: dict):
         f"🤖 𝐀ɴᴅʀᴏɪᴅ   › {android}\n"
         f"🔋 𝐁ᴀᴛᴛᴇʀʏ  › {battery}\n"
         "╰──────────────────────╯\n"
-        "╭━━━ 📡 𝐌𝐎𝐍𝐈𝐓𝐎𝐑 𝐒𝐓𝐀𝐓𝐔𝐒 ━━━╮\n"
-        "✅ 𝐎𝐓ᴘ 𝐌ᴏɴɪᴛᴏʀ › ACTIVE\n"
-        "💬 𝐍ᴏᴛɪꜰɪᴄᴀᴛɪᴏɴ › ON\n"
-        "╰━━━━━━━━━━━━━━━━━━━━━━╯"
+        f"{latest_otp_block}"
     )
     mode = "online" if online else "offline"
     return text, device_actions_kb(device_id, mode, str(phone)), mode
@@ -3657,6 +3893,22 @@ async def _show_device_view(q, sess, device_id: str):
                     [InlineKeyboardButton("🔙 BACK", callback_data="menu_back")],
                 ]))
             return False
+    # Warm the card's latest-OTP display once when the device is opened. This
+    # is a single read for the card, not a monitor or polling loop.
+    card_fb_url = info.get("fb_url", "")
+    card_real_cid = info.get("real_cid", device_id)
+    card_cache_key = f"{card_fb_url}|{card_real_cid}"
+    if card_fb_url and card_cache_key not in _RECENT_OTP_TOP_KEYS:
+        try:
+            card_pairs = await fetch_last_sms(card_fb_url, card_real_cid, limit=25)
+            card_record = _latest_otp_record(card_pairs)
+            if card_record:
+                card_key, card_message, card_otp, _ = card_record
+                _RECENT_OTP_TOP_KEYS[card_cache_key] = (
+                    str(card_otp), _extract_msg_sender(card_message),
+                    _extract_msg_time(card_message, card_key))
+        except Exception as exc:
+            logger.debug("latest OTP card read failed for %s: %s", device_id, exc)
     text, markup, mode = _build_device_view(device_id, info)
     sess["current_device"] = device_id
     sess["mode"] = mode
@@ -3731,7 +3983,6 @@ async def _start_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _require_access(update, context):
         return
 
-    stop_sms_monitor(uid)
     _stop_admin_panel_live_task(uid)
     sess = await _ensure_session(uid)
     sess["devices"] = {}
@@ -3814,12 +4065,12 @@ async def _generate_number_callback_impl(update: Update, context: ContextTypes.D
     uid = q.from_user.id
     chat_id = q.message.chat_id
     sess = await _ensure_session(uid)
+    if q.data in ("change_number", "generate_number"):
+        _cancel_user_otp_check(uid)
 
-    # Stop the previous monitor before selecting a new device and show the
-    # existing smooth in-place transition on the current message.
+    # Selecting a device only opens its details. OTPs are fetched when the
+    # User taps CHECK OTP to perform a one-time Firebase fetch.
     if q.data == "change_number":
-        stop_sms_monitor(uid)
-
         # CHANGE NUMBER selects another cached number and opens its details
         # directly; it no longer sends the user back to the list.
         candidates = dict(sess.get("devices") or {})
@@ -3829,9 +4080,6 @@ async def _generate_number_callback_impl(update: Update, context: ContextTypes.D
         if choices:
             new_device_id, new_info = random.choice(choices)
             sess["current_device"] = new_device_id
-            await _activate_device_monitor(
-                context, uid, chat_id, new_device_id, new_info,
-                view_message_id=q.message.message_id)
             await _show_device_view(q, sess, new_device_id)
             return
 
@@ -3883,7 +4131,6 @@ async def _generate_number_callback_impl(update: Update, context: ContextTypes.D
     sess["online_count"] = len(devices)
     sess["offline_count"] = int(global_device_cache.get("offline_count", 0) or 0)
     sess["total_count"] = sess["online_count"] + sess["offline_count"]
-    stop_sms_monitor(uid)
     await _show_cached_device_list(q, sess)
     return
 
@@ -3902,7 +4149,7 @@ def _button_loading_status(callback_data: str) -> str:
         return "👥 Loading Refer & Earn..."
     if data in {"device_list", "scan_active"} or data.startswith(("dev:", "devpage:")):
         return "📱 Loading Numbers..."
-    if data.startswith(("sms", "smsmon")):
+    if data.startswith("sms"):
         return "📩 Loading OTPs..."
     if data.startswith(("payment_", "buy_access")):
         return "💳 Loading Payment..."
@@ -4531,6 +4778,52 @@ async def admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=admin_panel_kb())
 
 
+async def _handle_user_add_firebase(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle a normal (non-admin) user pasting a Firebase URL after ADD FIREBASE."""
+    uid = update.effective_user.id
+    sess = await _ensure_session(uid)
+    sess["awaiting_fb_add"] = False
+    context.user_data.pop("awaiting_url", None)
+    text = (update.effective_message.text or "").strip() if update.effective_message else ""
+    if len(sess.get("fb_list", [])) >= MAX_FIREBASES:
+        await update.effective_message.reply_text(
+            f"❌ Maximum {MAX_FIREBASES} Firebase allowed.", reply_markup=manage_fb_kb(uid))
+        return
+    url = normalize_fb_url(text)
+    if not url:
+        await update.effective_message.reply_text(
+            "❌ Invalid Firebase URL. Sahi URL dobara bhejein ya /start karein.",
+            reply_markup=manage_fb_kb(uid))
+        return
+    if url.rstrip("/") in {u.rstrip("/") for u, _ in sess.get("fb_list", [])}:
+        await update.effective_message.reply_text(
+            "⚠️ Ye Firebase pehle se added hai.", reply_markup=manage_fb_kb(uid))
+        return
+    wait_msg = await update.effective_message.reply_text("⏳ Firebase validate ho raha hai...")
+    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FB_REQUEST_TIMEOUT))
+    try:
+        clients, _ = await _try_fetch_clients(session, url)
+    except Exception as exc:
+        logger.warning("user add-firebase validation failed: %s", exc)
+        clients = None
+    finally:
+        await session.close()
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    if not clients:
+        await update.effective_message.reply_text(
+            "❌ Firebase unreachable ya invalid hai. URL check karke dobara try karein.",
+            reply_markup=manage_fb_kb(uid))
+        return
+    tag = f"FB{len(sess.get('fb_list', [])) + 1}"
+    sess.setdefault("fb_list", []).append((url, tag))
+    await update.effective_message.reply_text(
+        f"✅ Firebase added: `{tag}` ({len(clients)} clients)",
+        parse_mode="Markdown", reply_markup=manage_fb_kb(uid))
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Route admin text through the same per-user lock as button callbacks.
 
@@ -4538,6 +4831,13 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     this lock a fast button tap could race that state and make the input look
     randomly ignored.
     """
+    _sess = user_sessions.get(update.effective_user.id, {})
+    if context.user_data.get("awaiting_url") or _sess.get("awaiting_fb_add"):
+        user_id = update.effective_user.id
+        lock = _BUTTON_LOCKS.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            await _handle_user_add_firebase(update, context)
+        return
     if not (context.user_data.get("payment_admin_action")
             or context.user_data.get("admin_action")):
         return
@@ -4659,329 +4959,6 @@ async def payment_screenshot_handler(update: Update, context: ContextTypes.DEFAU
                                          reply_markup=markup)
         except Exception as exc:
             logger.warning("payment admin notification failed: %s", exc)
-
-
-# ============================================================
-# SMS MONITOR
-# ============================================================
-async def _delete_monitor_messages(bot, uid: int, chat_id: int, message_ids=None):
-    state = sms_monitor_state.get(uid, {})
-    ids = list(message_ids if message_ids is not None
-               else state.get("sent_message_ids", []))
-    if not ids:
-        return
-    for message_id in ids:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        except Exception as exc:
-            logger.info("could not delete SMS %s: %s", message_id, exc)
-    if message_ids is None:
-        state["sent_message_ids"] = []
-
-
-async def _delete_monitor_status_message(bot, uid: int, chat_id: int):
-    state = sms_monitor_state.get(uid, {})
-    message_id = state.get("monitor_message_id")
-    if not message_id:
-        return
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception as exc:
-        logger.info("could not delete monitor status %s: %s", message_id, exc)
-    state.pop("monitor_message_id", None)
-
-
-def touch_sms_monitor(uid: int):
-    """Reset idle timer whenever user taps a button."""
-    state = sms_monitor_state.get(uid)
-    if state:
-        state["last_activity"] = time.monotonic()
-
-
-def stop_sms_monitor(uid: int):
-    task = sms_monitor_tasks.pop(uid, None)
-    state = sms_monitor_state.get(uid)
-    if state:
-        bot = state.get("bot")
-        chat_id = state.get("chat_id")
-        if bot and chat_id:
-            message_ids = list(state.get("sent_message_ids", []))
-            if message_ids:
-                asyncio.create_task(_delete_monitor_messages(bot, uid, chat_id, message_ids))
-            asyncio.create_task(_delete_monitor_status_message(bot, uid, chat_id))
-    if task and not task.done():
-        task.cancel()
-    sms_monitor_state.pop(uid, None)
-
-
-def _msg_fingerprint(ts_key: str, m: dict) -> str:
-    sender = _extract_msg_sender(m)
-    body = _extract_msg_body(m)
-    tval = ""
-    if isinstance(m, dict):
-        for k in ("time", "timestamp", "receivedTime", "sentTime",
-                  "dateTime", "createdAt"):
-            v = m.get(k)
-            if v is not None and str(v).strip():
-                tval = str(v).strip()
-                break
-    return f"{ts_key}|{sender}|{body}|{tval}"
-
-
-async def _sms_monitor_loop(bot, uid: int, chat_id: int, device_id: str,
-                             unlimited: bool = False,
-                             baseline_fingerprints=None,
-                             fb_url: str = "", task_token=None, state: dict = None):
-    started = time.monotonic()
-    seen_fingerprints = set(baseline_fingerprints or ())
-    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FB_REQUEST_TIMEOUT))
-    real_cid = device_id
-    resolved_fb_url = fb_url
-    stop_reason = None
-    next_status_check = 0.0
-    last_known_online = bool((state or {}).get("initial_online", True))
-
-    async def _device_is_online():
-        """Return explicit Firebase status, or None when it is unavailable."""
-        for node in ("clients", "devices"):
-            status_url = build_fb_endpoint(resolved_fb_url, f"{node}/{real_cid}")
-            data, result, _ = await fb_get_json(
-                session, status_url, retries=0, timeout=4)
-            if result != "SUCCESS" or not isinstance(data, dict):
-                continue
-            value = data.get("status")
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str):
-                normalized = value.strip().lower()
-                if normalized in {"online", "true", "1", "connected"}:
-                    return True
-                if normalized in {"offline", "false", "0", "disconnected"}:
-                    return False
-        return None
-
-    try:
-        tag, real_cid = _parse_prefixed(device_id)
-        if not resolved_fb_url:
-            resolved_fb_url = (
-                (state or {}).get("fb_url")
-                or sms_monitor_state.get(uid, {}).get("fb_url")
-                or _find_fb_url_by_tag(uid, tag))
-        if not resolved_fb_url:
-            return
-        url_with_query = build_fb_endpoint(
-            resolved_fb_url, f"messages/{real_cid}",
-            query='orderBy="$key"&limitToLast=50')
-        url_plain = build_fb_endpoint(resolved_fb_url, f"messages/{real_cid}")
-        while True:
-            if not unlimited and (time.monotonic() - started >= SMS_MONITOR_DURATION):
-                break
-            current_state = sms_monitor_state.get(uid)
-            if current_state is None or current_state is not state:
-                break
-            if unlimited and uid not in ADMIN_IDS:
-                last_activity = current_state.get("last_activity", started)
-                if (time.monotonic() - last_activity) >= SMS_MONITOR_IDLE_TIMEOUT:
-                    stop_reason = "idle"
-                    break
-            if uid not in ADMIN_IDS and not has_access(uid):
-                stop_reason = "revoked"
-                break
-            if time.monotonic() >= next_status_check:
-                online = await _device_is_online()
-                next_status_check = time.monotonic() + DEVICE_STATUS_CHECK_INTERVAL
-                if online is True:
-                    last_known_online = True
-                elif online is False and last_known_online:
-                    stop_reason = "offline"
-                    break
-            data, status, err = await fb_get_json(session, url_with_query,
-                                                   retries=0, timeout=6)
-            if status != "SUCCESS" or not isinstance(data, (dict, list)) or not data:
-                data, status, err = await fb_get_json(session, url_plain,
-                                                       retries=0, timeout=6)
-            if status != "SUCCESS" or not isinstance(data, (dict, list)) or not data:
-                await asyncio.sleep(SMS_MONITOR_INTERVAL)
-                continue
-            pairs = _newest_with_keys(data, limit=50)
-            current_fps = [(k, m, _msg_fingerprint(k, m)) for k, m in pairs]
-            new_msgs = [(k, m, fp) for k, m, fp in current_fps
-                        if fp not in seen_fingerprints]
-            new_msgs.sort(key=lambda x: str(x[0]))
-            for ts_key, m, fp in new_msgs:
-                sender = _extract_msg_sender(m)
-                body = _extract_msg_body(m)
-                if not body:
-                    body = "(no message body)"
-                if _is_promotional_sms(body):
-                    seen_fingerprints.add(fp)
-                    continue
-                when = _extract_msg_time(m, ts_key).replace(" | ", " • ")
-                otp = _extract_otp(body)
-                alert_lines = [
-                    "💬 ʟɪᴠᴇ ꜱᴍꜱ ʀᴇᴄᴇɪᴠᴇᴅ!",
-                    "〰️〰️〰️〰️〰️〰️〰️〰️〰️〰️",
-                    "",
-                    f"📱 ꜰrom: {sender}",
-                    f"⏱️ ᴛime: {when}",
-                    "",
-                    f"{body}",
-                ]
-                if otp:
-                    alert_lines.extend(["", f"🔑 ᴏᴛᴘ ᴅᴇᴛᴇᴄᴛᴇᴅ: `{otp}`"])
-                alert_text = "\n".join(alert_lines)
-                try:
-                    sent_message = await bot.send_message(
-                        chat_id=chat_id,
-                        text=_bold_blockquote(alert_text),
-                        parse_mode="HTML")
-                    seen_fingerprints.add(fp)
-                    state = sms_monitor_state.get(uid)
-                    if state is not None and state is current_state:
-                        state.setdefault("sent_message_ids", []).append(
-                            sent_message.message_id)
-                except Exception as e:
-                    logger.error("[SMS MONITOR] notify error uid=%s err=%r",
-                                 uid, e, exc_info=True)
-            if len(seen_fingerprints) > 500:
-                seen_fingerprints = set(fp for _, _, fp in current_fps)
-            await asyncio.sleep(SMS_MONITOR_INTERVAL)
-
-        if stop_reason == "offline":
-            await _delete_monitor_messages(bot, uid, chat_id)
-            await _delete_monitor_status_message(bot, uid, chat_id)
-            offline_text = _bold_blockquote(
-                "⚠️ 𝗡𝗨𝗠𝗕𝗘𝗥 𝗢𝗙𝗙𝗟𝗜𝗡𝗘\n\n"
-                f"📞 𝗡𝘂𝗺𝗯𝗲𝗿: {current_state.get('phone', 'N/A') if current_state else 'N/A'}\n"
-                "📡 𝗬𝗲𝗵 𝗻𝘂𝗺𝗯𝗲𝗿 𝗼𝗳𝗳𝗹𝗶𝗻𝗲 𝗰𝗵𝗮𝗹𝗮 𝗴𝗮𝘆𝗮 𝗵𝗮𝗶.\n"
-                "🔄 𝗢𝗧𝗣 𝗺𝗼𝗻𝗶𝘁𝗼𝗿𝗶𝗻𝗴 𝘀𝘁𝗼𝗽𝗽𝗲𝗱.")
-            try:
-                message_id = (current_state or {}).get("view_message_id")
-                if message_id:
-                    await bot.edit_message_text(
-                        chat_id=chat_id, message_id=message_id,
-                        text=offline_text, parse_mode="HTML",
-                        reply_markup=device_offline_kb())
-                else:
-                    await bot.send_message(
-                        chat_id=chat_id, text=offline_text, parse_mode="HTML",
-                        reply_markup=device_offline_kb())
-            except Exception as e:
-                logger.error("offline device notify uid=%s err=%r", uid, e)
-                try:
-                    await bot.send_message(
-                        chat_id=chat_id, text=offline_text, parse_mode="HTML",
-                        reply_markup=device_offline_kb())
-                except Exception as fallback_error:
-                    logger.error("offline fallback notify uid=%s err=%r", uid, fallback_error)
-        elif not unlimited:
-            await _delete_monitor_messages(bot, uid, chat_id)
-            await _delete_monitor_status_message(bot, uid, chat_id)
-            try:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=("⏱️ *SMS Monitor Auto-Stopped*\n\n"
-                          "✅ Time poora ho gaya.\n"
-                          "▶️ Dobara GET NUMBER dabao."),
-                    parse_mode="Markdown", reply_markup=connect_inline_kb())
-            except Exception as e:
-                logger.error(f"auto-stop notify: {e}")
-        elif stop_reason == "idle":
-            await _delete_monitor_messages(bot, uid, chat_id)
-            await _delete_monitor_status_message(bot, uid, chat_id)
-            try:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=_bold_blockquote(
-                        "⏱️ 𝗠𝗢𝗡𝗜𝗧𝗢𝗥 𝗔𝗨𝗧𝗢-𝗦𝗧𝗢𝗣𝗣𝗘𝗗\n\n"
-                        "⚠️ 𝟭𝟬 𝗺𝗶𝗻𝘂𝘁𝗲𝘀 𝘀𝗲 𝗸𝗼𝗶 𝗯𝘂𝘁𝘁𝗼𝗻 𝗻𝗮𝗵𝗶 𝗱𝗮𝗯𝗮𝘆𝗮\n\n"
-                        "🔄 𝗔𝗰𝗰𝗲𝘀𝘀 𝗮𝗴𝗮𝗶𝗻 𝗸𝗲 𝗹𝗶𝘆𝗲 /start 𝗱𝗮𝗯𝗮𝗼 𝗮𝘂𝗿 𝗻𝗮𝘆𝗮 𝗺𝗼𝗻𝗶𝘁𝗼𝗿 𝘀𝘁𝗮𝗿𝘁 𝗸𝗮𝗿𝗼."),
-                    parse_mode="HTML",
-                    reply_markup=connect_inline_kb())
-            except Exception as e:
-                logger.error(f"idle-stop notify: {e}")
-        elif stop_reason == "revoked":
-            await _delete_monitor_messages(bot, uid, chat_id)
-            await _delete_monitor_status_message(bot, uid, chat_id)
-            try:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=_bold_blockquote(
-                        "⛔ 𝗠𝗢𝗡𝗜𝗧𝗢𝗥 𝗦𝗧𝗢𝗣𝗣𝗘𝗗\n\n"
-                        "⚠️ 𝗬𝗼𝘂𝗿 𝗮𝗰𝗰𝗲𝘀𝘀 𝗵𝗮𝘀 𝗯𝗲𝗲𝗻 𝗿𝗲𝘃𝗼𝗸𝗲𝗱.\n\n"
-                        "🔗 𝗥𝗲𝗷𝗼𝗶𝗻 𝗮𝗹𝗹 𝗰𝗵𝗮𝗻𝗻𝗲𝗹𝘀 𝗮𝗻𝗱 𝘀𝗲𝗻𝗱 /start"),
-                    parse_mode="HTML",
-                    reply_markup=connect_inline_kb())
-            except Exception as e:
-                logger.error(f"revoke-stop notify: {e}")
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.error("[SMS MONITOR] crashed uid=%s err=%r", uid, e, exc_info=True)
-    finally:
-        try:
-            await session.close()
-        except Exception:
-            pass
-        current_state = sms_monitor_state.get(uid)
-        if current_state is state:
-            sms_monitor_state.pop(uid, None)
-            sms_monitor_tasks.pop(uid, None)
-
-
-def start_sms_monitor(bot, uid: int, chat_id: int, device_id: str,
-                       unlimited: bool = False, baseline_fingerprints=None,
-                       fb_url: str = "", view_message_id: int = None,
-                       phone: str = "", initial_online: bool = True):
-    # Skip restart if already monitoring the exact same device for this user.
-    # Repeated restarts were creating load and log spam.
-    existing = sms_monitor_state.get(uid)
-    if existing and existing.get("device_id") == device_id and existing.get("fb_url") == fb_url:
-        logger.debug("sms monitor already running uid=%s device=%s — skip restart", uid, device_id)
-        return
-    stop_sms_monitor(uid)
-    task_token = object()
-    now = time.monotonic()
-    state = {
-        "device_id": device_id, "chat_id": chat_id,
-        "sent_message_ids": [], "bot": bot, "unlimited": unlimited,
-        "baseline_fingerprints": set(baseline_fingerprints or ()),
-        "fb_url": fb_url, "task_token": task_token,
-        "last_activity": now,
-        "view_message_id": view_message_id,
-        "phone": phone or "N/A",
-        "initial_online": bool(initial_online),
-    }
-    sms_monitor_state[uid] = state
-    task = asyncio.create_task(_sms_monitor_loop(
-        bot, uid, chat_id, device_id, unlimited=unlimited,
-        baseline_fingerprints=baseline_fingerprints,
-        fb_url=fb_url, task_token=task_token, state=state))
-    sms_monitor_tasks[uid] = task
-    logger.info("[SMS MONITOR] started uid=%s device=%s fb_url=%s baseline_count=%d",
-                uid, device_id, fb_url, len(baseline_fingerprints or ()))
-
-
-async def _activate_device_monitor(context, uid: int, chat_id: int,
-                                   device_id: str, info: dict,
-                                   view_message_id: int = None):
-    """Start live monitoring for a selected device after seeding old SMS."""
-    stop_sms_monitor(uid)
-    baseline_fingerprints = set()
-    try:
-        baseline_pairs = await fetch_last_sms(
-            info.get("fb_url", ""), info.get("real_cid", device_id), limit=50)
-        baseline_fingerprints = {
-            _msg_fingerprint(key, message) for key, message in baseline_pairs
-        }
-    except Exception as exc:
-        logger.warning("device monitor baseline unavailable: %s", exc)
-    start_sms_monitor(
-        context.bot, uid, chat_id, device_id, unlimited=True,
-        baseline_fingerprints=baseline_fingerprints,
-        fb_url=info.get("fb_url", ""), view_message_id=view_message_id,
-        phone=str(info.get("phone") or "N/A"),
-        initial_online=bool(info.get("online", True)))
 
 
 def _parse_prefixed(device_id: str):
@@ -5476,8 +5453,7 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
             f"👥 Total users: `{len(known_users)}`\n"
             f"🔗 Firebases: `{len(global_fb_list)}`\n"
             f"🔗 Force-join channels: `{len(REQUIRED_CHANNELS)}`\n"
-            f"💾 Active sessions: `{len(user_sessions)}`\n"
-            f"📨 Active SMS monitors: `{len(sms_monitor_tasks)}`\n",
+            f"💾 Active sessions: `{len(user_sessions)}`\n",
             parse_mode="Markdown", reply_markup=admin_back_kb())
         return
 
@@ -5747,7 +5723,7 @@ async def _admin_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYP
 # SMS VIEW
 # ============================================================
 async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str] = None):
-    """Fetch and display last N SMS for a device."""
+    """Check Firebase for a new OTP and show only a live OTP alert."""
     fb_url = info.get("fb_url", "")
     real_cid = info.get("real_cid", device_id)
     tag = info.get("fb_tag", "?")
@@ -5768,69 +5744,128 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
         real_cid = parsed_cid
         tag = parsed_tag
 
+    tap_started = time.time()
     try:
-        await _safe_edit_callback_message(q, "⏳ Fetching SMS...")
-    except Exception:
-        pass
+        cache_key = f"{fb_url}|{real_cid}"
+        pre_tap_key = _RECENT_OTP_TOP_KEYS.get(cache_key)
+        baseline_pairs = await fetch_last_sms(fb_url, real_cid, limit=5)
+        baseline_pairs = [
+            (key, message) for key, message in baseline_pairs
+            if not _is_promotional_sms(_extract_msg_body(message))
+        ]
+        latest_record = _latest_otp_record(baseline_pairs)
+        latest = latest_record[:3] if latest_record else None
 
-    pairs = await fetch_last_sms(fb_url, real_cid, limit=FB_MESSAGES_LIMIT)
-    pairs = [
-        (ts_key, message) for ts_key, message in pairs
-        if not _is_promotional_sms(_extract_msg_body(message))
-    ]
+        current_top_key = None
+        if latest:
+            key, message, otp = latest
+            current_top_key = (
+                str(otp), _extract_msg_sender(message),
+                _extract_msg_time(message, key))
+            _RECENT_OTP_TOP_KEYS[cache_key] = current_top_key
 
-    if not pairs:
-        await _safe_edit_callback_message(
-            q,
-            f"📭 *No SMS records found.*\n\n"
-            f"🌐 Firebase: `{tag}`\n"
-            f"📱 Device: `{real_cid}`",
-            parse_mode="Markdown",
-            reply_markup=sms_view_kb(device_id))
+        # The tap window is [tap_time - 20s, tap_time + 30s]. This means an OTP
+        # received shortly before the tap is still returned to the user.
+        if latest:
+            key, message, otp = latest
+            message_age = tap_started - _message_epoch(key, message)
+            is_recent = message_age <= OTP_CHECK_LOOKBACK_SECONDS or message_age < 0
+            is_new_since_device_list = (
+                pre_tap_key is not None and current_top_key != pre_tap_key)
+            shown = _RECENT_OTP_SHOWN.get(cache_key)
+            already_shown = bool(
+                shown and (current_top_key == shown[0] or
+                           (_message_epoch(key, message) > 0 and
+                            shown[1] > 0 and
+                            _message_epoch(key, message) <= shown[1])))
+            # Match main(1).py: a top OTP different from the pre-tap cache is
+            # new even when the Firebase timestamp format is unavailable.
+            if not already_shown and (is_recent or is_new_since_device_list):
+                _RECENT_OTP_SHOWN[cache_key] = (
+                    current_top_key, _message_epoch(key, message))
+                await _show_live_otp_alert(q, info, device_id, tag, real_cid,
+                                           key, message, otp)
+                await _refresh_device_card_latest_otp(q, info, device_id)
+                return
+
+        # Wait briefly for a brand-new Firebase message, like main.py's tap flow.
+        known_top_key = current_top_key
+        deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(1)
+            polled = await fetch_last_sms(fb_url, real_cid, limit=5)
+            polled = [
+                (key, message) for key, message in polled
+                if not _is_promotional_sms(_extract_msg_body(message))
+            ]
+            polled_record = _latest_otp_record(polled)
+            if polled_record:
+                key, message, otp, polled_epoch = polled_record
+                polled_top_key = (
+                    str(otp), _extract_msg_sender(message),
+                    _extract_msg_time(message, key))
+                shown = _RECENT_OTP_SHOWN.get(cache_key)
+                already_shown = bool(
+                    shown and (polled_top_key == shown[0] or
+                               (polled_epoch > 0 and shown[1] > 0 and
+                                polled_epoch <= shown[1])))
+                if polled_top_key != known_top_key and not already_shown:
+                    _RECENT_OTP_TOP_KEYS[cache_key] = polled_top_key
+                    _RECENT_OTP_SHOWN[cache_key] = (polled_top_key, polled_epoch)
+                    await _show_live_otp_alert(q, info, device_id, tag, real_cid,
+                                               key, message, otp)
+                    await _refresh_device_card_latest_otp(q, info, device_id)
+                    return
+
+        # Match main.py: no-result is silent and the device card stays visible.
+        return
+    except Exception as exc:
+        logger.warning("one-time OTP check failed device=%s: %s", device_id, exc)
+        # A transient Firebase error must not replace the device card with an
+        # error message; the user can tap CHECK OTP again.
         return
 
-    lines = [f"📩 LAST {len(pairs)} SMS", "",
-             "━━━━━━━━━━━━━━━━━━━━━━━",
-             f"🌐 Firebase: {tag}",
-             f"📱 Device: {real_cid}",
-             "━━━━━━━━━━━━━━━━━━━━━━━"]
-    circled_numbers = ("①", "②", "③", "④", "⑤")
-    for i, (ts_key, m) in enumerate(pairs, 1):
-        sender = _extract_msg_sender(m)
-        body = _extract_msg_body(m)
-        when = _extract_msg_time(m, ts_key)
-        otp = _extract_otp(body)
-        number = _extract_number(sender)
-        if not body:
-            body = "(no body)"
-        number_label = circled_numbers[i - 1] if i <= len(circled_numbers) else f"{i}."
-        
-        # Add separator between SMS
-        if i > 1:
-            lines.append("━━━━━━━━━━━━━━━━━━━━━━━")
-        
-        lines.extend(["",
-                      f"{number_label} ᴅᴇᴠɪᴄᴇ ɴᴀᴍᴇ: {sender}",
-                      f"⏱️ ᴛɪᴍᴇ: {when}",
-                      "〰️〰️〰️〰️〰️〰️〰️〰️〰️〰️",
-                      f"{_otp_short_message(sender, body)}"])
-        if otp:
-            lines.append(f"🔑 ᴏᴛᴘ: `{otp}`")
-    if updated_at:
-        lines.extend(["",
-                      "━━━━━━━━━━━━━━━━━━━━━━━",
-                      "𝗨𝗽𝗱𝗮𝘁𝗲𝗱",
-                      "━━━━━━━━━━━━━━━━━━━━━━━"])
-    text = "\n".join(lines)
-    
-    # Send all SMS in single message (no separate chats)
-    if len(text) > 3800:
-        # If too long, split but keep in one message with ... continuation
-        text = text[:3800] + "\n\n... (truncated - too many SMS)"
-    
-    await _safe_edit_callback_message(
-        q, text, parse_mode="Markdown",
-        reply_markup=sms_view_kb(device_id))
+
+def _otp_message_fingerprint(ts_key: str, message: dict) -> str:
+    """Stable identity for a Firebase message used by the tap-only OTP check."""
+    return "|".join((
+        str(ts_key),
+        _extract_msg_sender(message),
+        _extract_msg_body(message),
+        _extract_msg_time(message, ts_key),
+    ))
+
+
+async def _show_live_otp_alert(q, info: dict, device_id: str, tag: str,
+                               real_cid: str, key: str, message: dict, otp: str):
+    """Render one newly received OTP in the live-SMS alert format."""
+    sender = _extract_msg_sender(message)
+    body = _extract_msg_body(message) or "(no message body)"
+    when = _extract_msg_time(message, key).replace(" | ", " • ")
+    alert_text = (
+        "💬 ʟɪᴠᴇ ꜱᴍꜱ ʀᴇᴄᴇɪᴠᴇᴅ!\n"
+        "〰️〰️〰️〰️〰️〰️〰️〰️〰️〰️\n\n"
+        f"📱 ꜰrom: {html_escape(sender)}\n"
+        f"⏱️ ᴛime: {html_escape(when)}\n\n"
+        f"{html_escape(body)}\n\n"
+        f"🔑 ᴏᴛᴘ ᴅᴇᴛᴇᴄᴛᴇᴅ: <code>{html_escape(str(otp))}</code>"
+    )
+    await q.get_bot().send_message(
+        chat_id=q.message.chat_id,
+        text=alert_text,
+        parse_mode="HTML")
+
+
+async def _refresh_device_card_latest_otp(q, info: dict, device_id: str):
+    """Refresh only the existing device card after a successful OTP alert."""
+    try:
+        text, markup, _ = _build_device_view(device_id, info)
+        await q.message.edit_text(text, parse_mode="Markdown", reply_markup=markup)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logger.debug("latest OTP card refresh failed: %s", exc)
+    except Exception as exc:
+        logger.debug("latest OTP card refresh failed: %s", exc)
 
 
 # ============================================================
@@ -5862,6 +5897,14 @@ async def _show_user_payment_detail(q, context, method: str, plan: dict):
     context.user_data["awaiting_payment_screenshot"] = {
         "method": method, "plan_id": plan.get("id"),
         "network": context.user_data.pop("payment_network_for_detail", "")}
+    # Remember the exact plan list this detail came from so the PLANS back
+    # button returns there. (payment_usdt alone opens the network picker,
+    # which made the old f"payment_{method}" back button land in the
+    # wrong place for USDT.)
+    context.user_data["payment_detail_back"] = {
+        "method": method,
+        "network": context.user_data.get("awaiting_payment_screenshot", {}).get("network", ""),
+    }
     text = (
         f"📦 <b>{duration}</b>\n\n"
         f"⏱ Duration: <b>{duration}</b>\n"
@@ -5872,7 +5915,7 @@ async def _show_user_payment_detail(q, context, method: str, plan: dict):
         "❸ Admin approval के बाद access तुरंत activate होगा।"
     )
     markup = InlineKeyboardMarkup([[
-        styled_button("🔙 PLANS", f"payment_{method}", "primary"),
+        styled_button("🔙 PLANS", "payment_back", "primary"),
         styled_button("🏠 MENU", "main_menu", "danger"),
     ]])
     qr_id = (_default_upi_account().get("qr_file_id") if method == "upi"
@@ -5930,6 +5973,32 @@ async def _user_feature_callback(update: Update, context: ContextTypes.DEFAULT_T
             q,
             f"📦 <b>{'UPI / INR' if method == 'upi' else 'USDT / DOLLAR'} PLANS</b>\n\nPlan choose करो:",
             parse_mode="HTML", reply_markup=payment_plans_kb(method))
+        return True
+    if data == "payment_back":
+        back = context.user_data.get("payment_detail_back") or {}
+        method = back.get("method", "upi")
+        network = back.get("network", "")
+        if method == "usdt" and network:
+            cfg = PAYMENT_CONFIG.get("usdt_networks", {}).get(network, {})
+            rows = []
+            for plan in cfg.get("plans", []):
+                rows.append([styled_button(f"📦 {_plan_duration(plan.get('hours', 0))} — {plan.get('price', 0)} USDT",
+                                           f"payment_plan:usdt:{network}:{plan.get('id')}", "primary")])
+            rows.append([styled_button("🔙 NETWORKS", "payment_usdt", "danger")])
+            await _replace_callback_with_text(
+                q, f"💵 <b>{network.upper()} USD PLANS</b>\n\nPlan choose करो:",
+                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+            return True
+        if method == "usdt":
+            await _replace_callback_with_text(
+                q,
+                "💵 <b>USD PAYMENT</b>\n\nBEP20 या TRC20 network choose करो:",
+                parse_mode="HTML", reply_markup=payment_usd_networks_kb())
+            return True
+        await _replace_callback_with_text(
+            q,
+            "📦 <b>UPI / INR PLANS</b>\n\nPlan choose करो:",
+            parse_mode="HTML", reply_markup=payment_plans_kb("upi"))
         return True
     if data.startswith("payment_usdt_network:"):
         network = data.split(":", 1)[1]
@@ -6022,25 +6091,22 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data in ("buy_access", "payment_upi", "payment_usdt", "payment_unavailable",
-                "refer_earn", "copy_ref_link", "share_ref_link", "profile") \
+                "payment_back", "refer_earn", "copy_ref_link", "share_ref_link", "profile") \
             or data.startswith(("payment_plan:", "payment_usdt_network:", "payment_no_plans:")):
         await _user_feature_callback(update, context, data)
         return
 
     if not await _require_access(update, context, edit_target=q.message):
-        uid_check = q.from_user.id
-        if uid_check in sms_monitor_state and uid_check not in ADMIN_IDS:
-            stop_sms_monitor(uid_check)
         return
 
     uid = q.from_user.id
-    touch_sms_monitor(uid)
 
     if data == "main_menu":
-        stop_sms_monitor(uid)
+        _trigger_recent_otp_refresh()
+        _cancel_user_otp_check(uid)
         await _replace_callback_with_text(
             q,
-            _bold_blockquote(build_welcome_caption_joined(
+            _bold_text(build_welcome_caption_joined(
                 q.from_user.first_name or "User", uid)),
             parse_mode="HTML", reply_markup=connect_inline_kb(uid))
         return
@@ -6063,7 +6129,6 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data == "menu_back":
-        stop_sms_monitor(uid)
         context.user_data["awaiting_url"] = False
         sess["awaiting_fb_add"] = False
         if not sess.get("fb_list"):
@@ -6077,16 +6142,25 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
             parse_mode="Markdown", reply_markup=manage_fb_kb(uid))
         return
 
+    if data == "add_fb":
+        sess["awaiting_fb_add"] = True
+        context.user_data["awaiting_url"] = True
+        await q.edit_message_text(
+            "🔗 *Add Firebase*\n\n"
+            "Firebase Realtime Database URL bhejein:\n"
+            "`https://your-project-default-rtdb.firebaseio.com`\n\n"
+            "Cancel karne ke liye /start bhejein ya 🔙 BACK dabayein.",
+            parse_mode="Markdown", reply_markup=manage_fb_kb(uid))
+        return
+
     if data == "scan_active":
-        stop_sms_monitor(uid)
         await q.edit_message_text("⏳ Scanning online devices...")
         await scan_and_show(update, context, edit_target=q.message)
         return
 
     if data == "device_list":
         # Return to the same cached page from which the device was opened.
-        # Keep the live monitor running while the user browses the list.
-        touch_sms_monitor(uid)
+        _cancel_user_otp_check(uid)
         sess["current_device"] = ""
         if not sess.get("devices"):
             await _answer_callback_once(q, "No cached scan. Refreshing...", show_alert=False)
@@ -6096,7 +6170,6 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data.startswith("scan_fb:"):
-        stop_sms_monitor(uid)
         try:
             idx = int(data.split(":", 1)[1])
             if idx < 0 or idx >= len(sess.get("fb_list", [])):
@@ -6122,7 +6195,6 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
             sess["active_fb_idx"] = min(sess.get("active_fb_idx", 0),
                                           max(0, len(fb_list) - 1))
             sess["devices"] = {}
-            stop_sms_monitor(uid)
             await q.edit_message_text(
                 f"🗑️ *Firebase Deleted*\n\n"
                 f"Removed: `{removed[1]}`\n"
@@ -6150,6 +6222,31 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception as e:
             logger.error(f"open firebase: {e}")
             await _answer_callback_once(q, "Firebase scan failed.", show_alert=True)
+        return
+
+    if data.startswith("devpage_sel:"):
+        devices = sess.get("devices", {})
+        total_pages = max(1, (len(devices) + DEVICES_PER_PAGE - 1) // DEVICES_PER_PAGE)
+        try:
+            cur_page = int(data.split(":", 1)[1])
+        except ValueError:
+            cur_page = 0
+        rows = []
+        row = []
+        for p in range(total_pages):
+            label = f"✅ {p+1}" if p == cur_page else str(p+1)
+            row.append(styled_button(label, f"devpage:{p}", "primary"))
+            if len(row) == 5:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([styled_button("🔙 BACK", "device_list", "danger")])
+        await q.edit_message_text(
+            f"📄 <b>Page Select karo</b>\n"
+            f"<i>Total {total_pages} pages available hai</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows))
         return
 
     if data == "device_page_info":
@@ -6181,10 +6278,7 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
     if data.startswith("dev:"):
         device_id = data.split(":", 1)[1]
         info = sess.get("devices", {}).get(device_id, {})
-        if info:
-            await _activate_device_monitor(
-                context, uid, q.message.chat_id, device_id, info,
-                view_message_id=q.message.message_id)
+        _cancel_user_otp_check(uid)
         await _show_device_view(q, sess, device_id)
         return
 
@@ -6210,60 +6304,16 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         if data.startswith("sms_refresh:"):
             sess.setdefault("sms_last_updated", {})[device_id] = datetime.now().strftime("%I:%M %p")
         updated_at = sess.get("sms_last_updated", {}).get(device_id)
-        await _show_sms_safe(q, info, device_id, updated_at=updated_at)
-        return
+        _cancel_user_otp_check(uid)
+        task = asyncio.create_task(
+            _show_sms_safe(q, info, device_id, updated_at=updated_at))
+        _OTP_CHECK_TASKS[uid] = task
 
-    if data.startswith("smsmon_stop:"):
-        stop_sms_monitor(uid)
-        device_id = data.split(':', 1)[1]
-        await _show_device_view(q, sess, device_id)
-        return
+        def _clear_finished_otp_task(done_task):
+            if _OTP_CHECK_TASKS.get(uid) is done_task:
+                _OTP_CHECK_TASKS.pop(uid, None)
 
-    if data.startswith("smsmon:"):
-        device_id = data.split(":", 1)[1]
-        info = sess.get("devices", {}).get(device_id, {})
-        if not info:
-            parsed_tag, parsed_cid = _parse_prefixed(device_id)
-            fb_url = _find_fb_url_by_tag(uid, parsed_tag)
-            if fb_url:
-                info = {
-                    "fb_url": fb_url,
-                    "fb_tag": parsed_tag,
-                    "real_cid": parsed_cid,
-                    "phone": "",
-                    "online": True,
-                    "raw": {},
-                }
-                sess.setdefault("devices", {})[device_id] = info
-            else:
-                await _answer_callback_once(q, "Device not found.", show_alert=True)
-                return
-        phone = info.get("phone") or "N/A"
-        stop_sms_monitor(uid)
-        baseline_fingerprints = set()
-        try:
-            baseline_pairs = await fetch_last_sms(
-                info.get("fb_url", ""), info.get("real_cid", device_id), limit=50)
-            baseline_fingerprints = {
-                _msg_fingerprint(key, message) for key, message in baseline_pairs}
-        except Exception as exc:
-            logger.warning("manual SMS baseline unavailable: %s", exc)
-        start_sms_monitor(
-            context.bot, uid, q.message.chat_id, device_id,
-            baseline_fingerprints=baseline_fingerprints,
-            fb_url=info.get("fb_url", ""))
-        await q.edit_message_text(
-            "📨 *SMS Monitor Started*\n\n"
-            f"📱 *Device:* `{info.get('real_cid', device_id)}`\n"
-            f"📞 *Number:* `{phone}`\n\n"
-            "⏱️ *Duration:* 5 minutes\n"
-            "⚡ *Speed:* 1 sec polling\n\n"
-            "🔔 Har naya SMS turant yahan forward hoga.",
-            parse_mode="Markdown",
-            reply_markup=sms_monitor_kb(device_id))
-        state = sms_monitor_state.get(uid)
-        if state is not None:
-            state["monitor_message_id"] = q.message.message_id
+        task.add_done_callback(_clear_finished_otp_task)
         return
 
 
@@ -6355,17 +6405,13 @@ async def _maintenance_loop(bot):
             loop_count += 1
             if loop_count % max(1, CLEANUP_INTERVAL // ACCESS_CHECK_INTERVAL) == 0:
                 gc.collect()
-            for uid, task in list(sms_monitor_tasks.items()):
-                if task.done():
-                    sms_monitor_tasks.pop(uid, None)
             for uid, task in list(admin_panel_live_tasks.items()):
                 if task.done():
                     admin_panel_live_tasks.pop(uid, None)
 
             now = time.time()
-            # Only check users who currently have access or an active monitor.
-            # Checking every known user every 30s was saturating the event loop.
-            candidates = set(sms_monitor_state.keys())
+            # Only check users whose access record may need refreshing.
+            candidates = set()
             for uid_str, rec in REFERRAL_DB.items():
                 if uid_str.startswith("__"):
                     continue
@@ -6393,19 +6439,8 @@ async def _maintenance_loop(bot):
                     rec["expired_notified"] = True
                     rec["expiry_warning_sent"] = True
                     _save_referral_db()
-                    if uid in sms_monitor_state:
-                        logger.info("[MONITOR] auto-stop uid=%s reason=access_expired", uid)
-                        stop_sms_monitor(uid)
                     asyncio.create_task(
                         _send_access_expiry_notice(bot, uid, warning=False))
-
-            for uid in list(sms_monitor_state.keys()):
-                if uid in ADMIN_IDS:
-                    continue
-                await _refresh_shared_user_record(uid)
-                if not has_access(uid):
-                    logger.info("[MONITOR] auto-stop uid=%s reason=access_expired", uid)
-                    stop_sms_monitor(uid)
 
             if (REQUIRED_CHANNELS and
                     loop_count % max(1, CHANNEL_MEMBERSHIP_CHECK_INTERVAL // ACCESS_CHECK_INTERVAL) == 0):
@@ -6429,9 +6464,6 @@ async def _maintenance_loop(bot):
                     user_access_state[uid] = joined
                     if previous is True and not joined:
                         verified_access_users.discard(uid)
-                        if uid in sms_monitor_state and uid not in ADMIN_IDS:
-                            logger.info("[MONITOR] auto-stop uid=%s reason=channel_leave", uid)
-                            stop_sms_monitor(uid)
                         referrer_id = await check_referred_user_left(uid)
                         if referrer_id:
                             try:
@@ -6446,11 +6478,6 @@ async def _maintenance_loop(bot):
                             except Exception as exc:
                                 logger.info(
                                     "could not notify referrer %s: %s", referrer_id, exc)
-                            if referrer_id in sms_monitor_state and referrer_id not in ADMIN_IDS:
-                                logger.info(
-                                    "[MONITOR] auto-stop referrer uid=%s reason=referral_revoked",
-                                    referrer_id)
-                                stop_sms_monitor(referrer_id)
                         try:
                             await bot.send_message(
                                 chat_id=uid,
@@ -6475,20 +6502,12 @@ async def _maintenance_loop(bot):
 # SHUTDOWN
 # ============================================================
 async def _post_stop(app):
-    for task in list(sms_monitor_tasks.values()):
-        if not task.done():
-            task.cancel()
-    if sms_monitor_tasks:
-        await asyncio.gather(*sms_monitor_tasks.values(), return_exceptions=True)
-    sms_monitor_tasks.clear()
-    sms_monitor_state.clear()
     for task in list(admin_panel_live_tasks.values()):
         if not task.done():
             task.cancel()
     if admin_panel_live_tasks:
         await asyncio.gather(*admin_panel_live_tasks.values(), return_exceptions=True)
     admin_panel_live_tasks.clear()
-    logger.info("Monitor loops cancelled.")
 
 
 async def _channel_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6511,8 +6530,6 @@ async def _channel_member_update(update: Update, context: ContextTypes.DEFAULT_T
         return
     user_access_state[uid] = False
     verified_access_users.discard(uid)
-    if uid in sms_monitor_state:
-        stop_sms_monitor(uid)
     try:
         await context.bot.send_message(
             chat_id=uid,
@@ -6526,8 +6543,6 @@ async def _channel_member_update(update: Update, context: ContextTypes.DEFAULT_T
         logger.info("could not send immediate rejoin prompt uid=%s: %s", uid, exc)
 
     referrer_id = await check_referred_user_left(uid)
-    if referrer_id and referrer_id in sms_monitor_state and referrer_id not in ADMIN_IDS:
-        stop_sms_monitor(referrer_id)
 
 
 async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -6568,7 +6583,6 @@ def main():
     print(f"  Global FBs: {len(global_fb_list)}")
     print(f"  Force-join: {len(REQUIRED_CHANNELS)}")
     print(f"  Referral: 1 refer = {format_referral_reward()}")
-    print(f"  SMS Monitor idle timeout: {SMS_MONITOR_IDLE_TIMEOUT // 60} minutes")
     print("=" * 60)
 
     custom_bot = CustomEmojiBot(
@@ -6598,7 +6612,7 @@ def main():
                                           pattern=r"^(generate_number|change_number)$"))
     app.add_handler(CallbackQueryHandler(
         menu_callback,
-        pattern=r"^(device_list|menu_back|main_menu|buy_access|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|device_page_info|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|smsmon:.+|smsmon_stop:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
+        pattern=r"^(device_list|menu_back|main_menu|buy_access|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|payment_back|add_fb|device_page_info|devpage_sel:\d+|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
     app.add_handler(MessageHandler(
         filters.PHOTO & filters.ChatType.PRIVATE,
         payment_screenshot_handler))

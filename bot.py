@@ -1968,6 +1968,10 @@ def _extract_otp(body: str) -> Optional[str]:
     # then wider phrasings, split/spaced codes, and finally standalone
     # 8/6/5/4-digit fallbacks (longest first).
     patterns = [
+        # --- high-priority 4-digit OTP patterns ---
+        r'(?:otp|code|pin|passcode|verification)\s+(?:for\s+[^.]{0,30}?\s+)?is\s+(\d{4})',
+        r'(?:otp|code|pin)\s*[:\-]\s*(\d{4})',
+        r'(?:your|the)\s+(?:otp|code|pin)\s+(?:is\s+)?(\d{4})',
         # --- explicit OTP/code context (original high-confidence set) ---
         r'\b(\d{4,8})\b\s+is\s+(?:your\s+)?(?:one[- ]time\s+password|otp|verification\s+code|login\s+code|passcode)\b',
         r'\b(?:one[- ]time\s+password|otp|verification\s+code|login\s+code|passcode)\b\s*(?:is|:)\s*(\d{4,8})\b',
@@ -2051,6 +2055,25 @@ def _extract_otp(body: str) -> Optional[str]:
                 and candidate.upper() not in skip):
             return candidate
 
+    # Reward / voucher / promo / coupon codes (alphanumeric, 6-16 chars)
+    # Matches: "Reward Code is JHPJ6EU3JFW4", "Voucher: ABC123XYZ", etc.
+    reward_patterns = [
+        r'(?:reward|voucher|promo|coupon|gift|redeem|claim)\s+(?:code|id|number)\s*(?:is|:|-)?\s*([A-Za-z0-9]{6,16})',
+        r'(?:code|voucher|coupon)\s*(?:is|:|-)\s*([A-Za-z0-9]{6,16})',
+        r'(?:your|the)\s+(?:reward|voucher|promo|coupon|gift)\s+(?:code\s+)?(?:is|:|-)?\s*([A-Za-z0-9]{6,16})',
+    ]
+    for rp in reward_patterns:
+        match = re.search(rp, text, re.IGNORECASE)
+        if match:
+            candidate = match.group(1)
+            # Must have at least one letter and one digit to avoid pure words
+            if (any(ch.isdigit() for ch in candidate)
+                    and any(ch.isalpha() for ch in candidate)
+                    and len(candidate) >= 6):
+                return candidate
+
+    if re.search(r'\d{4}', text):
+        logger.debug("OTP extract miss (has 4+ digits): %s", text[:120])
     return None
 
 _PROMO_OFFER_PATTERNS = (
@@ -6101,7 +6124,8 @@ async def _user_feature_callback(update: Update, context: ContextTypes.DEFAULT_T
             share_button = InlineKeyboardButton(
                 "📤 SHARE", url=share_url,
                 api_kwargs={"style": "primary"})
-            await q.edit_message_text(
+            await _safe_edit_callback_message(
+                q,
                 "👥 𝐑ᴇꜰᴇʀ & 𝐄ᴀʀɴ\n\n"
                 f"🎁 𝐇ᴀʀ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟ ʀᴇꜰᴇʀʀᴀʟ ᴘᴇ +{format_referral_reward()} 𝐅𝐑𝐄𝐄 ᴀᴄᴄᴇꜱꜱ!\n\n"
                 f"🔗 𝐓ᴜᴍʜᴀʀᴀ 𝐑ᴇꜰᴇʀʀᴀʟ 𝐋ɪɴᴋ:\n{link}\n\n"
@@ -6589,6 +6613,12 @@ async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_
         if "query is too old" in msg or "query id is invalid" in msg:
             logger.debug("ignored expired callback query")
             return
+        if "there is no text in the message to edit" in msg:
+            logger.debug("ignored edit on non-text message")
+            return
+    if "conflict" in str(error).lower() and "getupdates" in str(error).lower():
+        logger.warning("Conflict: another bot instance is running. Stop the other instance.")
+        return
     logger.error(
         "telegram handler error update=%s: %s",
         type(update).__name__, error,

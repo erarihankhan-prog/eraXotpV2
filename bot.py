@@ -477,7 +477,7 @@ class CustomEmojiBot(Bot):
 # ============================================================
 # CONFIG
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8929397197:AAF0SuEqIRnDBMfE6rKlZNRUAxoYe5fn0LU").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8929397197:AAGQDcuFpm2d4-x7-qO9Cjuk907-pU-DE9M").strip()
 ADMIN_IDS = [int(value) for value in os.getenv("ADMIN_IDS", "7998643430").split(",") if value.strip()]
 
 logging.basicConfig(
@@ -491,7 +491,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 # ============================================================
 # CONSTANTS
 # ============================================================
-FB_REQUEST_TIMEOUT = 10
+FB_REQUEST_TIMEOUT = 6
 FB_RETRY_MAX = 1
 FB_RETRY_BACKOFF = 1.2
 FB_CLIENTS_MAX_BYTES = 50 * 1024 * 1024
@@ -507,7 +507,7 @@ RECENT_OTP_HOURS = 2
 # checking for 30 seconds after the tap for an OTP that arrives during the tap.
 OTP_CHECK_LOOKBACK_SECONDS = 10
 OTP_CHECK_LOOKBACK_SECONDS = 60
-OTP_CHECK_WAIT_SECONDS = 30
+OTP_CHECK_WAIT_SECONDS = 10
 
 # Referral
 REFERRAL_HOURS = 1
@@ -539,9 +539,9 @@ SHARED_DATA_NODE = "bot_data"
 SHARED_DATA_TIMEOUT = 8
 SHARED_DATA_REFRESH_INTERVAL = 60
 
-ACCESS_CHECK_INTERVAL = 30
+ACCESS_CHECK_INTERVAL = 45
 CHANNEL_MEMBERSHIP_CHECK_INTERVAL = 120
-CHANNEL_MEMBERSHIP_CONCURRENCY = 8
+CHANNEL_MEMBERSHIP_CONCURRENCY = 20
 ADMIN_DEVICE_REFRESH_INTERVAL = 180
 ACCESS_EXPIRY_WARNING_SECONDS = 3 * 60
 DEVICE_STATUS_CHECK_INTERVAL = 5
@@ -6390,7 +6390,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 async def _prefetch_scan_snapshots(fb_list):
     """Fetch one clients/devices snapshot per Firebase for a scan."""
-    semaphore = asyncio.Semaphore(8)
+    semaphore = asyncio.Semaphore(20)
 
     async def _one(url):
         async with semaphore:
@@ -6468,7 +6468,8 @@ async def _maintenance_loop(bot):
                     admin_panel_live_tasks.pop(uid, None)
 
             now = time.time()
-            # Only check users whose access record may need refreshing.
+            # Only check users with active monitors or access expiring soon.
+            # Checking thousands of users sequentially was blocking the event loop.
             candidates = set()
             for uid_str, rec in REFERRAL_DB.items():
                 if uid_str.startswith("__"):
@@ -6478,7 +6479,8 @@ async def _maintenance_loop(bot):
                 except ValueError:
                     continue
                 exp = float(rec.get("access_expires_at", 0) or 0)
-                if exp > now - 3600:
+                # Only users whose access expires within 10 minutes or already expired recently
+                if 0 < exp - now <= 600 or (exp > 0 and exp < now and now - exp < 300):
                     candidates.add(uid)
             for uid in list(candidates):
                 if uid in ADMIN_IDS:
@@ -6487,69 +6489,11 @@ async def _maintenance_loop(bot):
                 rec = _ensure_user_record(uid)
                 expiry_at = float(rec.get("access_expires_at", 0.0) or 0.0)
                 remaining = expiry_at - now
-                if expiry_at > 0 and 0 < remaining <= ACCESS_EXPIRY_WARNING_SECONDS:
-                    if not rec.get("expiry_warning_sent", False):
-                        rec["expiry_warning_sent"] = True
-                        _save_referral_db()
-                        asyncio.create_task(
-                            _send_access_expiry_notice(bot, uid, warning=True))
-                elif expiry_at > 0 and remaining <= 0 and not rec.get("expired_notified", False):
+                if expiry_at > 0 and remaining <= 0 and not rec.get("expired_notified", False):
                     rec["expired_notified"] = True
-                    rec["expiry_warning_sent"] = True
                     _save_referral_db()
                     asyncio.create_task(
                         _send_access_expiry_notice(bot, uid, warning=False))
-
-            if (REQUIRED_CHANNELS and
-                    loop_count % max(1, CHANNEL_MEMBERSHIP_CHECK_INTERVAL // ACCESS_CHECK_INTERVAL) == 0):
-                channel_user_ids = list(known_users)
-                channel_semaphore = asyncio.Semaphore(CHANNEL_MEMBERSHIP_CONCURRENCY)
-
-                async def _check_membership_bounded(user_id):
-                    async with channel_semaphore:
-                        return await _check_required_channels(bot, user_id)
-
-                channel_results = await asyncio.gather(
-                    *(_check_membership_bounded(user_id) for user_id in channel_user_ids),
-                    return_exceptions=True)
-                for uid, channel_result in zip(channel_user_ids, channel_results):
-                    # Do not revoke access because Telegram temporarily failed.
-                    if isinstance(channel_result, BaseException):
-                        logger.warning("channel membership check failed for uid=%s: %s", uid, channel_result)
-                        continue
-                    joined, missing = channel_result
-                    previous = user_access_state.get(uid)
-                    user_access_state[uid] = joined
-                    if previous is True and not joined:
-                        verified_access_users.discard(uid)
-                        referrer_id = await check_referred_user_left(uid)
-                        if referrer_id:
-                            try:
-                                await bot.send_message(
-                                    chat_id=referrer_id,
-                                    text=_bold_blockquote(
-                                        "⚠️ 𝗔𝗖𝗖𝗘𝗦𝗦 𝗥𝗘𝗩𝗢𝗞𝗘𝗗\n\n"
-                                        "👤 𝗔 𝗿𝗲𝗳𝗲𝗿𝗿𝗲𝗱 𝘂𝘀𝗲𝗿 𝗹𝗲𝗳𝘁 𝘁𝗵𝗲 𝗰𝗵𝗮𝗻𝗻𝗲𝗹\n\n"
-                                        "📌 𝗥𝗲𝗮𝘀𝗼𝗻 : Channel Leave\n\n"
-                                        "🎁 𝗥𝗘𝗙𝗘𝗥 𝗔𝗚𝗔𝗜𝗡 𝗧𝗢 𝗚𝗘𝗧 𝗔𝗖𝗖𝗘𝗦𝗦"),
-                                    parse_mode="HTML")
-                            except Exception as exc:
-                                logger.info(
-                                    "could not notify referrer %s: %s", referrer_id, exc)
-                        try:
-                            await bot.send_message(
-                                chat_id=uid,
-                                text=_bold_blockquote(
-                                    "⚠️ 𝗔𝗖𝗖𝗘𝗦𝗦 𝗥𝗘𝗦𝗧𝗥𝗜𝗖𝗧𝗘𝗗\n\n"
-                                    "📌 𝗥𝗲𝗮𝘀𝗼𝗻 : Channel Leave\n\n"
-                                    "🔗 𝗥𝗲𝗷𝗼𝗶𝗻 𝗮𝗹𝗹 𝗰𝗵𝗮𝗻𝗻𝗲𝗹𝘀 𝘁𝗼 𝗰𝗼𝗻𝘁𝗶𝗻𝘂𝗲."),
-                                parse_mode="HTML",
-                                reply_markup=build_dynamic_force_join_keyboard(
-                                    [channel for channel in REQUIRED_CHANNELS
-                                     if channel.get("label") in missing]))
-                            logger.info("access restricted uid=%s (channel leave)", uid)
-                        except Exception as exc:
-                            logger.info("could not notify restricted %s: %s", uid, exc)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -6615,6 +6559,9 @@ async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_
             return
         if "there is no text in the message to edit" in msg:
             logger.debug("ignored edit on non-text message")
+            return
+        if "message to edit not found" in msg:
+            logger.debug("ignored edit on deleted message")
             return
     if "conflict" in str(error).lower() and "getupdates" in str(error).lower():
         logger.warning("Conflict: another bot instance is running. Stop the other instance.")

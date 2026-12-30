@@ -477,7 +477,7 @@ class CustomEmojiBot(Bot):
 # ============================================================
 # CONFIG
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8929397197:AAF28Sff9Y9L1s-Iuv4xqLx2JkCENECouGI").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8929397197:AAF0SuEqIRnDBMfE6rKlZNRUAxoYe5fn0LU").strip()
 ADMIN_IDS = [int(value) for value in os.getenv("ADMIN_IDS", "7998643430").split(",") if value.strip()]
 
 logging.basicConfig(

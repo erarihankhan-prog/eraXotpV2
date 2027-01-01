@@ -5886,7 +5886,7 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
         known_top_key = current_top_key
         deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
         while asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1)
             polled = await fetch_last_sms(fb_url, real_cid, limit=15)
             polled = [
                 (key, message) for key, message in polled

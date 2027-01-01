@@ -505,7 +505,8 @@ RECENT_OTP_HOURS = 2
 # CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
 # CHECK OTP accepts an OTP received up to 60 seconds before the tap and keeps
 # checking for 30 seconds after the tap for an OTP that arrives during the tap.
-OTP_CHECK_LOOKBACK_SECONDS = 30
+OTP_CHECK_LOOKBACK_SECONDS = 10
+OTP_CHECK_LOOKBACK_SECONDS = 60
 OTP_CHECK_WAIT_SECONDS = 10
 
 # Referral
@@ -551,7 +552,7 @@ MEMBERSHIP_CACHE_TTL = 300.0
 # record is still refreshed regularly, but a slow Firebase request should not
 # block every Telegram callback.
 SHARED_USER_CACHE_TTL = 60.0
-RECENT_OTP_CACHE_TTL = 60.0
+RECENT_OTP_CACHE_TTL = 240.0
 
 DEFAULT_CHANNELS = [
     {"id": "@eraXbackUP", "label": "eraXbackUP", "url": "https://t.me/eraXbackUP"},
@@ -2104,18 +2105,6 @@ def _is_promotional_sms(body: str) -> bool:
     return offer_hits >= 2 or (offer_hits >= 1 and (has_cta or has_link))
 
 
-def _is_bank_sms(body: str) -> bool:
-    """Detect bank balance/transaction SMS that should not be treated as OTP."""
-    text = str(body or "").lower()
-    bank_keywords = (
-        "balance", "credited", "debited", "account", "transaction",
-        "avl bal", "available balance", "a/c", "ac no", "account no",
-        "withdrawn", "deposited", "imps", "neft", "rtgs", "upi txn",
-        "your a/c", "your account", "bal is", "bal:", "balance:",
-    )
-    return any(kw in text for kw in bank_keywords)
-
-
 def _otp_short_message(sender: str, body: str) -> str:
     parts = [part for part in re.split(r"[-_\s]+", str(sender)) if part]
     brand = "SMS"
@@ -2377,11 +2366,9 @@ async def _refresh_global_device_cache_once():
             and _is_valid_phone(info.get("phone")))
         for tag, counts in (per_fb or {}).items():
             counts["online"] = int(generated_online_per_fb.get(str(tag), 0))
-        # Keep old recent_otp_device_ids until new ones are computed
-        old_otp_ids = global_device_cache.get("recent_otp_device_ids") or []
         global_device_cache = {
             "devices": devices or {},
-            "recent_otp_device_ids": old_otp_ids,
+            "recent_otp_device_ids": None,
             "online_count": len(devices or {}),
             "raw_online_count": online_count,
             "offline_count": offline_count,
@@ -2720,7 +2707,7 @@ def _latest_otp_record(pairs):
     candidates = []
     for key, message in pairs:
         body = _extract_msg_body(message)
-        if not body or _is_promotional_sms(body) or _is_bank_sms(body):
+        if not body or _is_promotional_sms(body):
             continue
         otp = _extract_otp(body)
         if otp:
@@ -3484,7 +3471,7 @@ def _format_time(ts_key) -> str:
             elif n < 10**9:
                 return s
             dt = datetime.fromtimestamp(n)
-            return dt.strftime("%d-%m-%Y | %H:%M:%S")
+            return dt.strftime("%d-%m-%Y | %I:%M:%S %p")
         return s
     except Exception:
         return str(ts_key)
@@ -3598,13 +3585,9 @@ def device_list_kb(devices: Dict[str, dict], mode: str = "online", page: int = 0
         nav.append(styled_button("◀️ PREV", f"devpage:{page-1}", "primary"))
     nav.append(styled_button(f"📄 {page+1}/{total_pages}", f"devpage_sel:{page}"))
     if page < total_pages - 1:
-        nav.append(styled_button("NEXT", f"devpage:{page+1}", "primary",
-                                 icon_custom_emoji_id="6053128350644311646"))
+        nav.append(styled_button("NEXT ▶️", f"devpage:{page+1}", "primary"))
     rows.append(nav)
-    rows.append([
-        styled_button("🔍 SEARCH", "search_number", "primary"),
-        styled_button("🔄 REFRESH", "scan_active", "primary"),
-    ])
+    rows.append([styled_button("🔄 REFRESH", "scan_active", "primary")])
     rows.append([styled_button("🔙 BACK TO MAIN MENU", "main_menu", "danger")])
     return InlineKeyboardMarkup(rows)
 
@@ -3620,7 +3603,7 @@ def device_actions_kb(device_id: str, mode: str = "online", phone: str = ""):
             styled_button("✅ CHECK OTP", f"sms:{device_id}", "primary"),
             styled_button("📱 CHANGE NUMBER", "change_number", "success"),
         ],
-        [styled_button("🔙 BACK TO NUMBER LIST", "device_list", "danger")],
+        [styled_button("🔙 BACK TO DEVICE LIST", "device_list", "danger")],
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -3629,7 +3612,7 @@ def sms_view_kb(device_id: str, mode: str = "online"):
     return InlineKeyboardMarkup([
         [styled_button("✅ CHECK OTP AGAIN", f"sms_refresh:{device_id}", "primary")],
         [styled_button("📱 CHANGE NUMBER", "change_number", "success")],
-        [styled_button("🔙 BACK TO NUMBER", f"dev:{device_id}", "danger")],
+        [styled_button("🔙 BACK TO DEVICE", f"dev:{device_id}", "danger")],
     ])
 
 
@@ -3852,15 +3835,12 @@ async def _show_cached_device_list(q, sess):
     online_count = sess.get("online_count", 0)
     offline_count = sess.get("offline_count", 0)
     total_count = sess.get("total_count", online_count + offline_count)
-    import datetime
-    sync_time = datetime.datetime.now().strftime("%H:%M:%S")
     await q.edit_message_text(
-        f"📞 *NUMBERS INFO*\n"
-        f"🟢  LIVE » {online_count} NUMBERS ⚡\n"
-        f"🔴  SKIPPED » {offline_count} offline\n"
-        f"🕒 SYNC » {sync_time}\n"
-        f"──────────────────\n"
-        f"👉 Sirf ⚡ numbers — inhi se OTP 100% aata hai.",
+        f"📞 *DEVICES INFO*\n\n"
+        f"🟢 ONLINE : {online_count}\n"
+        f"🔴 OFFLINE : {offline_count}\n"
+        f"📊 TOTAL : {total_count}\n\n"
+        "⚡ Tap any number below to open its details and OTP options.",
         parse_mode="Markdown",
         reply_markup=device_list_kb(devices, mode="online", page=page))
 
@@ -4899,44 +4879,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     randomly ignored.
     """
     _sess = user_sessions.get(update.effective_user.id, {})
-    # Handle number search
-    if _sess.get("awaiting_search"):
-        query = (update.message.text or "").strip()
-        digits = re.sub(r"\D", "", query)
-        if len(digits) != 10:
-            await update.message.reply_text(
-                "❌ Sirf 10-digit number bhejo.",
-                reply_markup=InlineKeyboardMarkup([
-                    [styled_button("🔙 BACK", "device_list", "danger")]
-                ]))
-            return
-        _sess["awaiting_search"] = False
-        devices = _sess.get("devices", {})
-        found = None
-        for cid, info in devices.items():
-            phone = str(info.get("phone") or "").strip()
-            if phone == digits or phone.endswith(digits):
-                found = (cid, info)
-                break
-        if found:
-            cid, info = found
-            phone = info.get("phone", digits)
-            await update.message.reply_text(
-                f"✅ *FOUND* · {phone}\n\n"
-                f"Number mil gaya.",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup([
-                    [styled_button("✅ OPEN NUMBER", f"dev:{cid}", "success")],
-                    [styled_button("🔙 ONLINE LIST", "scan_active", "primary")],
-                ]))
-        else:
-            await update.message.reply_text(
-                "❌ Koi number match nahi hua.\n\n"
-                "Offline numbers bhi search hote hain.",
-                reply_markup=InlineKeyboardMarkup([
-                    [styled_button("🔙 BACK", "device_list", "danger")]
-                ]))
-        return
     if context.user_data.get("awaiting_url") or _sess.get("awaiting_fb_add"):
         user_id = update.effective_user.id
         lock = _BUTTON_LOCKS.setdefault(user_id, asyncio.Lock())
@@ -5869,18 +5811,31 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
                 _extract_msg_time(message, key))
             _RECENT_OTP_TOP_KEYS[cache_key] = current_top_key
 
-        # Show only if OTP is within lookback window (recent).
+        # The tap window is [tap_time - 20s, tap_time + 30s]. This means an OTP
+        # received shortly before the tap is still returned to the user.
         if latest:
             key, message, otp = latest
             message_age = tap_started - _message_epoch(key, message)
-            if 0 <= message_age <= OTP_CHECK_LOOKBACK_SECONDS:
-                _RECENT_OTP_SHOWN[cache_key] = (current_top_key, _message_epoch(key, message))
+            is_recent = message_age <= OTP_CHECK_LOOKBACK_SECONDS or message_age < 0
+            is_new_since_device_list = (
+                pre_tap_key is not None and current_top_key != pre_tap_key)
+            shown = _RECENT_OTP_SHOWN.get(cache_key)
+            already_shown = bool(
+                shown and (current_top_key == shown[0] or
+                           (_message_epoch(key, message) > 0 and
+                            shown[1] > 0 and
+                            _message_epoch(key, message) <= shown[1])))
+            # Match main(1).py: a top OTP different from the pre-tap cache is
+            # new even when the Firebase timestamp format is unavailable.
+            if not already_shown and (is_recent or is_new_since_device_list):
+                _RECENT_OTP_SHOWN[cache_key] = (
+                    current_top_key, _message_epoch(key, message))
                 await _show_live_otp_alert(q, info, device_id, tag, real_cid,
                                            key, message, otp)
                 await _refresh_device_card_latest_otp(q, info, device_id)
                 return
 
-        # Wait for a new OTP that arrives after the tap.
+        # Wait briefly for a brand-new Firebase message, like main.py's tap flow.
         known_top_key = current_top_key
         deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
         while asyncio.get_running_loop().time() < deadline:
@@ -5888,13 +5843,32 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
             polled = await fetch_last_sms(fb_url, real_cid, limit=15)
             polled = [
                 (key, message) for key, message in polled
-                if not _is_promotional_sms(_extract_msg_body(message)) and not _is_bank_sms(_extract_msg_body(message))
+                if not _is_promotional_sms(_extract_msg_body(message))
             ]
             polled_record = _latest_otp_record(polled)
             if polled_record:
                 key, message, otp, polled_epoch = polled_record
-                # Only show if this OTP arrived after the tap
-                if polled_epoch > tap_started:
+                polled_top_key = (
+                    str(otp), _extract_msg_sender(message),
+                    _extract_msg_time(message, key))
+                # A genuinely new OTP (different top key than the pre-tap top,
+                # or newer than the last shown one) must be shown even if a
+                # previous OTP was shown for this device.  The old code blocked
+                # it whenever its timestamp was <= the last shown timestamp,
+                # which silently dropped OTPs arriving after the first check.
+                is_new_top = polled_top_key != known_top_key
+                shown = _RECENT_OTP_SHOWN.get(cache_key)
+                is_newer_than_shown = bool(
+                    shown and polled_epoch > 0 and shown[1] > 0
+                    and polled_epoch > shown[1])
+                already_shown = bool(
+                    shown and not is_newer_than_shown
+                    and (polled_top_key == shown[0] or
+                         (polled_epoch > 0 and shown[1] > 0
+                          and polled_epoch <= shown[1])))
+                if is_new_top and not already_shown:
+                    _RECENT_OTP_TOP_KEYS[cache_key] = polled_top_key
+                    _RECENT_OTP_SHOWN[cache_key] = (polled_top_key, polled_epoch)
                     await _show_live_otp_alert(q, info, device_id, tag, real_cid,
                                                key, message, otp)
                     await _refresh_device_card_latest_otp(q, info, device_id)
@@ -5907,17 +5881,6 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
         # A transient Firebase error must not replace the device card with an
         # error message; the user can tap CHECK OTP again.
         return
-
-
-def _otp_message_fingerprint(ts_key: str, message: dict) -> str:
-    """Stable identity for a Firebase message used by the tap-only OTP check."""
-    return "|".join((
-        str(ts_key),
-        _extract_msg_sender(message),
-        _extract_msg_body(message),
-        _extract_msg_time(message, ts_key),
-    ))
-
 
 
 def _otp_message_fingerprint(ts_key: str, message: dict) -> str:
@@ -6249,20 +6212,8 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data == "scan_active":
-        await q.edit_message_text("⏳ Scanning online numbers...")
+        await q.edit_message_text("⏳ Scanning online devices...")
         await scan_and_show(update, context, edit_target=q.message)
-        return
-
-    if data == "search_number":
-        sess["awaiting_search"] = True
-        await q.edit_message_text(
-            "🔍 *SEARCH NUMBER*\n\n"
-            "10-digit number bhejo.\n\n"
-            "Offline numbers bhi search hote hain.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([
-                [styled_button("🔙 BACK", "device_list", "danger")]
-            ]))
         return
 
     if data == "device_list":
@@ -6409,7 +6360,7 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await _answer_callback_once(q, "Device not found. Please REFRESH.", show_alert=True)
                 return
         if data.startswith("sms_refresh:"):
-            sess.setdefault("sms_last_updated", {})[device_id] = datetime.now().strftime("%H:%M")
+            sess.setdefault("sms_last_updated", {})[device_id] = datetime.now().strftime("%I:%M %p")
         updated_at = sess.get("sms_last_updated", {}).get(device_id)
         _cancel_user_otp_check(uid)
         task = asyncio.create_task(
@@ -6487,14 +6438,11 @@ async def scan_and_show(update, context, edit_target=None, fb_idx=None):
     sess["online_count"] = online_count
     sess["offline_count"] = offline_count
     sess["total_count"] = total_count
-    import datetime
-    sync_time = datetime.datetime.now().strftime("%H:%M:%S")
-    text = (f"📞 *NUMBERS INFO*\n"
-            f"🟢  LIVE » {online_count} NUMBERS ⚡\n"
-            f"🔴  SKIPPED » {offline_count} offline\n"
-            f"🕒 SYNC » {sync_time}\n"
-            f"──────────────────\n"
-            f"👉 Sirf ⚡ numbers — inhi se OTP 100% aata hai.")
+    text = (f"📞 *DEVICES INFO*\n\n"
+            f"🟢 ONLINE : {online_count}\n"
+            f"🔴 OFFLINE : {offline_count}\n"
+            f"📊 TOTAL : {total_count}\n\n"
+            "Tap a device below.")
     markup = (device_list_kb(devices, mode="online", page=0)
               if devices else firebase_connected_kb(uid))
     if edit_target:
@@ -6677,7 +6625,7 @@ def main():
                                           pattern=r"^(generate_number|change_number)$"))
     app.add_handler(CallbackQueryHandler(
         menu_callback,
-        pattern=r"^(device_list|menu_back|main_menu|buy_access|search_number|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|payment_back|add_fb|device_page_info|devpage_sel:\d+|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
+        pattern=r"^(device_list|menu_back|main_menu|buy_access|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|payment_back|add_fb|device_page_info|devpage_sel:\d+|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
     app.add_handler(MessageHandler(
         filters.PHOTO & filters.ChatType.PRIVATE,
         payment_screenshot_handler))

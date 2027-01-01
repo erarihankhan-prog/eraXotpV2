@@ -3473,7 +3473,7 @@ def _format_time(ts_key) -> str:
             elif n < 10**9:
                 return s
             dt = datetime.fromtimestamp(n)
-            return dt.strftime("%I:%M %p").lstrip("0")
+            return dt.strftime("%d-%m-%Y | %H:%M:%S")
         return s
     except Exception:
         return str(ts_key)
@@ -6430,7 +6430,7 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await _answer_callback_once(q, "Device not found. Please REFRESH.", show_alert=True)
                 return
         if data.startswith("sms_refresh:"):
-            sess.setdefault("sms_last_updated", {})[device_id] = datetime.now().strftime("%I:%M %p")
+            sess.setdefault("sms_last_updated", {})[device_id] = datetime.now().strftime("%H:%M")
         updated_at = sess.get("sms_last_updated", {}).get(device_id)
         _cancel_user_otp_check(uid)
         task = asyncio.create_task(

@@ -501,7 +501,7 @@ CLEANUP_INTERVAL = 60
 ADMIN_PANEL_EDIT_INTERVAL = 5
 # A number is considered active only when its newest valid OTP is this recent.
 # Keep this as the single source of truth for cache refresh, scanning, and UI.
-RECENT_OTP_HOURS = 3
+RECENT_OTP_HOURS = 2
 # CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
 # CHECK OTP accepts an OTP received up to 60 seconds before the tap and keeps
 # checking for 30 seconds after the tap for an OTP that arrives during the tap.
@@ -5886,7 +5886,7 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
         known_top_key = current_top_key
         deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
         while asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
             polled = await fetch_last_sms(fb_url, real_cid, limit=15)
             polled = [
                 (key, message) for key, message in polled

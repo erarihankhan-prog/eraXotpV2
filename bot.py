@@ -501,7 +501,7 @@ CLEANUP_INTERVAL = 60
 ADMIN_PANEL_EDIT_INTERVAL = 5
 # A number is considered active only when its newest valid OTP is this recent.
 # Keep this as the single source of truth for cache refresh, scanning, and UI.
-RECENT_OTP_HOURS = 2
+RECENT_OTP_HOURS = 3
 # CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
 # CHECK OTP accepts an OTP received up to 60 seconds before the tap and keeps
 # checking for 30 seconds after the tap for an OTP that arrives during the tap.
@@ -2464,19 +2464,19 @@ def _group_service_name(sender: str, body: str) -> str:
 
 
 def _group_forward_text(info: dict, sender: str, when: str, body: str) -> str:
-    """Build the compact OTP group alert while keeping the complete SMS visible."""
+    """Build the OTP group alert as a Telegram table."""
     phone_raw = str(info.get("phone") or "").strip() if isinstance(info, dict) else ""
     phone = _group_mask_phone(phone_raw) if phone_raw else "—"
     service = _group_service_name(sender, body)
     return (
-        "⚡ 𝗡𝗲𝘄 𝗢𝗧𝗣 𝗥𝗲𝗰𝗲𝗶𝘃𝗲𝗱\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"📱 𝗡𝘂𝗺𝗯𝗲𝗿: {html_escape(phone)}\n"
-        f"📦 𝗦𝗲𝗿𝘃𝗶𝗰𝗲: {html_escape(service)}\n"
-        f"🔜 𝐓𝐈𝐌𝐄\n{html_escape(str(when or '—'))}\n"
-        "✅ 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗢𝗧𝗣 𝗗𝗲𝗹𝗶𝘃𝗲𝗿𝗲𝗱\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"{html_escape(str(body or '—'))}"
+        "<b>⚡ New OTP Received</b>\n"
+        "<table>\n"
+        f"<tr><td>📱 Number</td><td>{html_escape(phone)}</td></tr>\n"
+        f"<tr><td>📦 Service</td><td>{html_escape(service)}</td></tr>\n"
+        f"<tr><td>🕒 Time</td><td>{html_escape(str(when or '—'))}</td></tr>\n"
+        "<tr><td>✅ Status</td><td>OTP Delivered</td></tr>\n"
+        "</table>\n"
+        f"<pre>{html_escape(str(body or '—'))}</pre>"
     )
 
 
@@ -3585,9 +3585,13 @@ def device_list_kb(devices: Dict[str, dict], mode: str = "online", page: int = 0
         nav.append(styled_button("◀️ PREV", f"devpage:{page-1}", "primary"))
     nav.append(styled_button(f"📄 {page+1}/{total_pages}", f"devpage_sel:{page}"))
     if page < total_pages - 1:
-        nav.append(styled_button("NEXT ▶️", f"devpage:{page+1}", "primary"))
+        nav.append(styled_button("NEXT", f"devpage:{page+1}", "primary",
+                                 icon_custom_emoji_id="6053128350644311646"))
     rows.append(nav)
-    rows.append([styled_button("🔄 REFRESH", "scan_active", "primary")])
+    rows.append([
+        styled_button("🔍 SEARCH", "search_number", "primary"),
+        styled_button("🔄 REFRESH", "scan_active", "primary"),
+    ])
     rows.append([styled_button("🔙 BACK TO MAIN MENU", "main_menu", "danger")])
     return InlineKeyboardMarkup(rows)
 
@@ -3603,7 +3607,7 @@ def device_actions_kb(device_id: str, mode: str = "online", phone: str = ""):
             styled_button("✅ CHECK OTP", f"sms:{device_id}", "primary"),
             styled_button("📱 CHANGE NUMBER", "change_number", "success"),
         ],
-        [styled_button("🔙 BACK TO DEVICE LIST", "device_list", "danger")],
+        [styled_button("🔙 BACK TO NUMBER LIST", "device_list", "danger")],
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -3612,7 +3616,7 @@ def sms_view_kb(device_id: str, mode: str = "online"):
     return InlineKeyboardMarkup([
         [styled_button("✅ CHECK OTP AGAIN", f"sms_refresh:{device_id}", "primary")],
         [styled_button("📱 CHANGE NUMBER", "change_number", "success")],
-        [styled_button("🔙 BACK TO DEVICE", f"dev:{device_id}", "danger")],
+        [styled_button("🔙 BACK TO NUMBER", f"dev:{device_id}", "danger")],
     ])
 
 
@@ -3835,12 +3839,15 @@ async def _show_cached_device_list(q, sess):
     online_count = sess.get("online_count", 0)
     offline_count = sess.get("offline_count", 0)
     total_count = sess.get("total_count", online_count + offline_count)
+    import datetime
+    sync_time = datetime.datetime.now().strftime("%H:%M:%S")
     await q.edit_message_text(
-        f"📞 *DEVICES INFO*\n\n"
-        f"🟢 ONLINE : {online_count}\n"
-        f"🔴 OFFLINE : {offline_count}\n"
-        f"📊 TOTAL : {total_count}\n\n"
-        "⚡ Tap any number below to open its details and OTP options.",
+        f"📞 *NUMBERS INFO*\n"
+        f"🟢  LIVE » {online_count} NUMBERS ⚡\n"
+        f"🔴  SKIPPED » {offline_count} offline\n"
+        f"🕒 SYNC » {sync_time}\n"
+        f"──────────────────\n"
+        f"👉 Sirf ⚡ numbers — inhi se OTP 100% aata hai.",
         parse_mode="Markdown",
         reply_markup=device_list_kb(devices, mode="online", page=page))
 
@@ -4879,6 +4886,44 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     randomly ignored.
     """
     _sess = user_sessions.get(update.effective_user.id, {})
+    # Handle number search
+    if _sess.get("awaiting_search"):
+        query = (update.message.text or "").strip()
+        digits = re.sub(r"\D", "", query)
+        if len(digits) != 10:
+            await update.message.reply_text(
+                "❌ Sirf 10-digit number bhejo.",
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_button("🔙 BACK", "scan_active", "danger")]
+                ]))
+            return
+        _sess["awaiting_search"] = False
+        devices = _sess.get("devices", {})
+        found = None
+        for cid, info in devices.items():
+            phone = str(info.get("phone") or "").strip()
+            if phone == digits or phone.endswith(digits):
+                found = (cid, info)
+                break
+        if found:
+            cid, info = found
+            phone = info.get("phone", digits)
+            await update.message.reply_text(
+                f"✅ *FOUND* · {phone}\n\n"
+                f"Number mil gaya.",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_button("✅ OPEN NUMBER", f"dev:{cid}", "success")],
+                    [styled_button("🔙 ONLINE LIST", "scan_active", "primary")],
+                ]))
+        else:
+            await update.message.reply_text(
+                "❌ Koi number match nahi hua.\n\n"
+                "Offline numbers bhi search hote hain.",
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_button("🔙 BACK", "scan_active", "danger")]
+                ]))
+        return
     if context.user_data.get("awaiting_url") or _sess.get("awaiting_fb_add"):
         user_id = update.effective_user.id
         lock = _BUTTON_LOCKS.setdefault(user_id, asyncio.Lock())
@@ -6212,8 +6257,20 @@ async def _menu_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data == "scan_active":
-        await q.edit_message_text("⏳ Scanning online devices...")
+        await q.edit_message_text("⏳ Scanning online numbers...")
         await scan_and_show(update, context, edit_target=q.message)
+        return
+
+    if data == "search_number":
+        sess["awaiting_search"] = True
+        await q.edit_message_text(
+            "🔍 *SEARCH NUMBER*\n\n"
+            "10-digit number bhejo.\n\n"
+            "Offline numbers bhi search hote hain.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_button("🔙 BACK", "scan_active", "danger")]
+            ]))
         return
 
     if data == "device_list":
@@ -6438,11 +6495,14 @@ async def scan_and_show(update, context, edit_target=None, fb_idx=None):
     sess["online_count"] = online_count
     sess["offline_count"] = offline_count
     sess["total_count"] = total_count
-    text = (f"📞 *DEVICES INFO*\n\n"
-            f"🟢 ONLINE : {online_count}\n"
-            f"🔴 OFFLINE : {offline_count}\n"
-            f"📊 TOTAL : {total_count}\n\n"
-            "Tap a device below.")
+    import datetime
+    sync_time = datetime.datetime.now().strftime("%H:%M:%S")
+    text = (f"📞 *NUMBERS INFO*\n"
+            f"🟢  LIVE » {online_count} NUMBERS ⚡\n"
+            f"🔴  SKIPPED » {offline_count} offline\n"
+            f"🕒 SYNC » {sync_time}\n"
+            f"──────────────────\n"
+            f"👉 Sirf ⚡ numbers — inhi se OTP 100% aata hai.")
     markup = (device_list_kb(devices, mode="online", page=0)
               if devices else firebase_connected_kb(uid))
     if edit_target:
@@ -6625,7 +6685,7 @@ def main():
                                           pattern=r"^(generate_number|change_number)$"))
     app.add_handler(CallbackQueryHandler(
         menu_callback,
-        pattern=r"^(device_list|menu_back|main_menu|buy_access|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|payment_back|add_fb|device_page_info|devpage_sel:\d+|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
+        pattern=r"^(device_list|menu_back|main_menu|buy_access|search_number|payment_upi|payment_usdt|payment_usdt_network:.+|payment_plan:.+|payment_no_plans:.+|payment_unavailable|payment_back|add_fb|device_page_info|devpage_sel:\d+|refer_earn|copy_ref_link|share_ref_link|profile|dev:.+|sms_refresh:.+|sms:.+|force_verify|scan_active|scan_fb:\d+|delete_fb:\d+|fbnoop:\d+|devpage:\d+|manage_firebase)$"))
     app.add_handler(MessageHandler(
         filters.PHOTO & filters.ChatType.PRIVATE,
         payment_screenshot_handler))

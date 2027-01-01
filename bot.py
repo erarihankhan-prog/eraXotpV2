@@ -2703,7 +2703,7 @@ _RECENT_OTP_SHOWN: Dict[str, Tuple[Tuple[str, str, str], float]] = {}
 
 
 def _latest_otp_record(pairs):
-    """Return the newest OTP record by message timestamp, not Firebase key order."""
+    """Return the newest OTP record. Prefer valid timestamps; fall back to Firebase key order."""
     candidates = []
     for key, message in pairs:
         body = _extract_msg_body(message)
@@ -2711,11 +2711,19 @@ def _latest_otp_record(pairs):
             continue
         otp = _extract_otp(body)
         if otp:
-            candidates.append((key, message, otp, _message_epoch(key, message)))
+            epoch = _message_epoch(key, message)
+            candidates.append((key, message, otp, epoch))
     if not candidates:
         return None
+    # Prefer candidates with valid timestamps (epoch > 0)
     dated = [item for item in candidates if item[3] > 0]
-    return max(dated, key=lambda item: item[3]) if dated else candidates[0]
+    if dated:
+        # Sort by timestamp descending, then by key descending (newer keys last)
+        dated.sort(key=lambda item: (item[3], str(item[0])), reverse=True)
+        return dated[0]
+    # No valid timestamps: use Firebase key order (later keys are newer)
+    candidates.sort(key=lambda item: str(item[0]), reverse=True)
+    return candidates[0]
 
 
 async def _filter_devices_with_recent_otp(devices: Dict[str, dict], hours: int = 6):
@@ -3186,7 +3194,7 @@ async def _send_access_expiry_notice(bot, uid: int, warning: bool = False):
     else:
         text = (
             "⛔ 𝗔𝗖𝗖𝗘𝗦𝗦 𝗘𝗫𝗣𝗜𝗥𝗘𝗗\n\n"
-            "⚠️ 𝗔𝗽𝗸𝗮 𝗮𝗰𝗰𝗲𝘀𝘀 𝗲𝘅𝗽𝗶𝗿𝗲 𝗵𝗼 𝗴𝗮𝘆𝗮 𝗵𝗮𝗶.\n"
+            "⚠️ 𝗔𝗽𝗸𝗮 𝗮𝗰𝗰𝗲𝘀𝘀 𝗲𝘅𝗽𝗶𝗿𝗲 𝗵𝗼 𝗴𝗮𝘆𝗮 𝗵??𝗶.\n"
             "🛒 𝗕𝘂𝘆 𝗔𝗰𝗰𝗲𝘀𝘀 𝗸𝗮𝗿𝗲𝗻 𝘆𝗮 𝗳𝗿𝗶𝗲𝗻𝗱𝘀 𝗿𝗲𝗳𝗲𝗿 𝗸𝗮𝗿𝗸𝗲 𝗮𝗰𝗰𝗲𝘀𝘀 𝗽𝗮𝘆𝗲𝗻."
         )
     try:
@@ -3471,7 +3479,7 @@ def _format_time(ts_key) -> str:
             elif n < 10**9:
                 return s
             dt = datetime.fromtimestamp(n)
-            return dt.strftime("%d-%m-%Y | %I:%M:%S %p")
+            return dt.strftime("%I:%M %p").lstrip("0")
         return s
     except Exception:
         return str(ts_key)
@@ -5856,29 +5864,15 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
                 _extract_msg_time(message, key))
             _RECENT_OTP_TOP_KEYS[cache_key] = current_top_key
 
-        # The tap window is [tap_time - 20s, tap_time + 30s]. This means an OTP
-        # received shortly before the tap is still returned to the user.
+        # Always show the latest OTP when CHECK OTP is tapped.
         if latest:
             key, message, otp = latest
-            message_age = tap_started - _message_epoch(key, message)
-            is_recent = message_age <= OTP_CHECK_LOOKBACK_SECONDS or message_age < 0
-            is_new_since_device_list = (
-                pre_tap_key is not None and current_top_key != pre_tap_key)
-            shown = _RECENT_OTP_SHOWN.get(cache_key)
-            already_shown = bool(
-                shown and (current_top_key == shown[0] or
-                           (_message_epoch(key, message) > 0 and
-                            shown[1] > 0 and
-                            _message_epoch(key, message) <= shown[1])))
-            # Match main(1).py: a top OTP different from the pre-tap cache is
-            # new even when the Firebase timestamp format is unavailable.
-            if not already_shown and (is_recent or is_new_since_device_list):
-                _RECENT_OTP_SHOWN[cache_key] = (
-                    current_top_key, _message_epoch(key, message))
-                await _show_live_otp_alert(q, info, device_id, tag, real_cid,
-                                           key, message, otp)
-                await _refresh_device_card_latest_otp(q, info, device_id)
-                return
+            _RECENT_OTP_SHOWN[cache_key] = (
+                current_top_key, _message_epoch(key, message))
+            await _show_live_otp_alert(q, info, device_id, tag, real_cid,
+                                       key, message, otp)
+            await _refresh_device_card_latest_otp(q, info, device_id)
+            return
 
         # Wait briefly for a brand-new Firebase message, like main.py's tap flow.
         known_top_key = current_top_key

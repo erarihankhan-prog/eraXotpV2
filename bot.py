@@ -505,8 +505,7 @@ RECENT_OTP_HOURS = 2
 # CHECK OTP accepts an OTP received up to 10 seconds before the tap and keeps
 # CHECK OTP accepts an OTP received up to 60 seconds before the tap and keeps
 # checking for 30 seconds after the tap for an OTP that arrives during the tap.
-OTP_CHECK_LOOKBACK_SECONDS = 10
-OTP_CHECK_LOOKBACK_SECONDS = 10
+OTP_CHECK_LOOKBACK_SECONDS = 30
 OTP_CHECK_WAIT_SECONDS = 10
 
 # Referral
@@ -552,7 +551,7 @@ MEMBERSHIP_CACHE_TTL = 300.0
 # record is still refreshed regularly, but a slow Firebase request should not
 # block every Telegram callback.
 SHARED_USER_CACHE_TTL = 60.0
-RECENT_OTP_CACHE_TTL = 240.0
+RECENT_OTP_CACHE_TTL = 60.0
 
 DEFAULT_CHANNELS = [
     {"id": "@eraXbackUP", "label": "eraXbackUP", "url": "https://t.me/eraXbackUP"},
@@ -2105,6 +2104,18 @@ def _is_promotional_sms(body: str) -> bool:
     return offer_hits >= 2 or (offer_hits >= 1 and (has_cta or has_link))
 
 
+def _is_bank_sms(body: str) -> bool:
+    """Detect bank balance/transaction SMS that should not be treated as OTP."""
+    text = str(body or "").lower()
+    bank_keywords = (
+        "balance", "credited", "debited", "account", "transaction",
+        "avl bal", "available balance", "a/c", "ac no", "account no",
+        "withdrawn", "deposited", "imps", "neft", "rtgs", "upi txn",
+        "your a/c", "your account", "bal is", "bal:", "balance:",
+    )
+    return any(kw in text for kw in bank_keywords)
+
+
 def _otp_short_message(sender: str, body: str) -> str:
     parts = [part for part in re.split(r"[-_\s]+", str(sender)) if part]
     brand = "SMS"
@@ -2709,7 +2720,7 @@ def _latest_otp_record(pairs):
     candidates = []
     for key, message in pairs:
         body = _extract_msg_body(message)
-        if not body or _is_promotional_sms(body):
+        if not body or _is_promotional_sms(body) or _is_bank_sms(body):
             continue
         otp = _extract_otp(body)
         if otp:
@@ -5858,31 +5869,18 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
                 _extract_msg_time(message, key))
             _RECENT_OTP_TOP_KEYS[cache_key] = current_top_key
 
-        # The tap window is [tap_time - 20s, tap_time + 30s]. This means an OTP
-        # received shortly before the tap is still returned to the user.
+        # Show only if OTP is within lookback window (recent).
         if latest:
             key, message, otp = latest
             message_age = tap_started - _message_epoch(key, message)
-            is_recent = message_age <= OTP_CHECK_LOOKBACK_SECONDS or message_age < 0
-            is_new_since_device_list = (
-                pre_tap_key is not None and current_top_key != pre_tap_key)
-            shown = _RECENT_OTP_SHOWN.get(cache_key)
-            already_shown = bool(
-                shown and (current_top_key == shown[0] or
-                           (_message_epoch(key, message) > 0 and
-                            shown[1] > 0 and
-                            _message_epoch(key, message) <= shown[1])))
-            # Match main(1).py: a top OTP different from the pre-tap cache is
-            # new even when the Firebase timestamp format is unavailable.
-            if not already_shown and (is_recent or is_new_since_device_list):
-                _RECENT_OTP_SHOWN[cache_key] = (
-                    current_top_key, _message_epoch(key, message))
+            if 0 <= message_age <= OTP_CHECK_LOOKBACK_SECONDS:
+                _RECENT_OTP_SHOWN[cache_key] = (current_top_key, _message_epoch(key, message))
                 await _show_live_otp_alert(q, info, device_id, tag, real_cid,
                                            key, message, otp)
                 await _refresh_device_card_latest_otp(q, info, device_id)
                 return
 
-        # Wait briefly for a brand-new Firebase message, like main.py's tap flow.
+        # Wait for a new OTP that arrives after the tap.
         known_top_key = current_top_key
         deadline = asyncio.get_running_loop().time() + OTP_CHECK_WAIT_SECONDS
         while asyncio.get_running_loop().time() < deadline:
@@ -5890,32 +5888,13 @@ async def _show_sms_safe(q, info: dict, device_id: str, updated_at: Optional[str
             polled = await fetch_last_sms(fb_url, real_cid, limit=15)
             polled = [
                 (key, message) for key, message in polled
-                if not _is_promotional_sms(_extract_msg_body(message))
+                if not _is_promotional_sms(_extract_msg_body(message)) and not _is_bank_sms(_extract_msg_body(message))
             ]
             polled_record = _latest_otp_record(polled)
             if polled_record:
                 key, message, otp, polled_epoch = polled_record
-                polled_top_key = (
-                    str(otp), _extract_msg_sender(message),
-                    _extract_msg_time(message, key))
-                # A genuinely new OTP (different top key than the pre-tap top,
-                # or newer than the last shown one) must be shown even if a
-                # previous OTP was shown for this device.  The old code blocked
-                # it whenever its timestamp was <= the last shown timestamp,
-                # which silently dropped OTPs arriving after the first check.
-                is_new_top = polled_top_key != known_top_key
-                shown = _RECENT_OTP_SHOWN.get(cache_key)
-                is_newer_than_shown = bool(
-                    shown and polled_epoch > 0 and shown[1] > 0
-                    and polled_epoch > shown[1])
-                already_shown = bool(
-                    shown and not is_newer_than_shown
-                    and (polled_top_key == shown[0] or
-                         (polled_epoch > 0 and shown[1] > 0
-                          and polled_epoch <= shown[1])))
-                if is_new_top and not already_shown:
-                    _RECENT_OTP_TOP_KEYS[cache_key] = polled_top_key
-                    _RECENT_OTP_SHOWN[cache_key] = (polled_top_key, polled_epoch)
+                # Only show if this OTP arrived after the tap
+                if polled_epoch > tap_started:
                     await _show_live_otp_alert(q, info, device_id, tag, real_cid,
                                                key, message, otp)
                     await _refresh_device_card_latest_otp(q, info, device_id)

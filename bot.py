@@ -2464,19 +2464,19 @@ def _group_service_name(sender: str, body: str) -> str:
 
 
 def _group_forward_text(info: dict, sender: str, when: str, body: str) -> str:
-    """Build the OTP group alert as a Telegram table."""
+    """Build the compact OTP group alert while keeping the complete SMS visible."""
     phone_raw = str(info.get("phone") or "").strip() if isinstance(info, dict) else ""
     phone = _group_mask_phone(phone_raw) if phone_raw else "—"
     service = _group_service_name(sender, body)
     return (
-        "<b>⚡ New OTP Received</b>\n"
-        "<table>\n"
-        f"<tr><td>📱 Number</td><td>{html_escape(phone)}</td></tr>\n"
-        f"<tr><td>📦 Service</td><td>{html_escape(service)}</td></tr>\n"
-        f"<tr><td>🕒 Time</td><td>{html_escape(str(when or '—'))}</td></tr>\n"
-        "<tr><td>✅ Status</td><td>OTP Delivered</td></tr>\n"
-        "</table>\n"
-        f"<pre>{html_escape(str(body or '—'))}</pre>"
+        "⚡ 𝗡𝗲𝘄 𝗢𝗧𝗣 𝗥𝗲𝗰𝗲𝗶𝘃𝗲𝗱\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📱 𝗡𝘂𝗺𝗯𝗲𝗿: {html_escape(phone)}\n"
+        f"📦 𝗦𝗲𝗿𝘃𝗶𝗰𝗲: {html_escape(service)}\n"
+        f"🔜 𝐓𝐈𝐌𝐄\n{html_escape(str(when or '—'))}\n"
+        "✅ 𝗦𝘁𝗮𝘁𝘂𝘀: 𝗢𝗧𝗣 𝗗𝗲𝗹𝗶𝘃𝗲𝗿𝗲𝗱\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{html_escape(str(body or '—'))}"
     )
 
 
